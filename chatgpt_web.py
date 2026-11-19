@@ -38,6 +38,96 @@ CHROME_CDP_STARTUP_TIMEOUT_SECONDS = 10.0
 CHROME_CDP_RETRY_SECONDS = 0.25
 DEFAULT_SETTLE_SECONDS = 0.35
 DEFAULT_POLL_SECONDS = 1.0
+# The observer stores only the most recent DOM state per changed assistant message.
+# Draining it from the existing Playwright worker keeps all browser calls on one
+# thread and avoids inspecting the entire transcript on every watcher tick.
+ACP_STREAM_OBSERVER_SCRIPT = r"""(options) => {
+    const finalId = options?.finalId ?? null;
+    const KEY = '__poorGirlsCodexAcpStreamV2';
+    const selector = '[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"]';
+    const userSelector = '[data-message-author-role="user"], [data-chatgpt-search-unit-key$=":user"]';
+    const blocksSelector = 'p,h1,h2,h3,h4,h5,h6,pre,ul,ol,table,blockquote,hr';
+    const blocksTags = new Set(['P','H1','H2','H3','H4','H5','H6','PRE','UL','OL','TABLE','BLOCKQUOTE','HR']);
+    const skip = new Set(['BUTTON','SCRIPT','STYLE','SVG','NOSCRIPT']);
+    const messageId = node => node.getAttribute('data-message-id') ||
+        (node.getAttribute('data-chatgpt-search-message-ids') || '').trim().split(/\s+/)[0] ||
+        node.querySelector('[data-chatgpt-selection-message-id]')?.getAttribute('data-chatgpt-selection-message-id');
+    const read = node => {
+        const id = messageId(node);
+        const body = node.querySelector('[data-markdown-text-style="assistant-message"], .markdown') ||
+            node.querySelector('[data-response-body]') || node;
+        const text = (body.innerText || '').trim();
+        if (!id || !text) return null;
+        const blocks = [];
+        // Walk through React/DIL presentation wrappers. Keep inline formatting
+        // together with its paragraph instead of splitting individual spans.
+        const walk = element => {
+            if (skip.has(element.tagName) || element.hasAttribute('hidden') ||
+                element.getAttribute('aria-hidden') === 'true') return;
+            if (blocksTags.has(element.tagName)) {
+                blocks.push({html:element.outerHTML, text:(element.innerText || '').trim()});
+                return;
+            }
+            const children = [...element.children].filter(e => !skip.has(e.tagName) &&
+                !e.hasAttribute('hidden') && e.getAttribute('aria-hidden') !== 'true');
+            if (!children.length) {
+                if ((element.innerText || '').trim()) blocks.push({html:element.outerHTML, text:element.innerText.trim()});
+                return;
+            }
+            const hasDirectText = [...element.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim());
+            const hasBlockDescendant = Boolean(element.querySelector(blocksSelector));
+            const isStructuralWrapper = ['DIV','SECTION','ARTICLE','MAIN'].includes(element.tagName);
+            if (isStructuralWrapper && !hasDirectText && (hasBlockDescendant ||
+                children.every(child => ['DIV','SECTION','ARTICLE','MAIN'].includes(child.tagName)))) {
+                children.forEach(walk);
+            } else if ((element.innerText || '').trim()) {
+                blocks.push({html:element.outerHTML, text:element.innerText.trim()});
+            }
+        };
+        walk(body);
+        return {id,text,html:body.innerHTML || '',blocks};
+    };
+    if (finalId) {
+        const node = [...document.querySelectorAll(selector)].reverse().find(n => messageId(n) === finalId);
+        return node ? read(node) : null;
+    }
+    const afterLastUser = () => {
+        const users = document.querySelectorAll(userSelector);
+        const latest = users.length ? users[users.length - 1] : null;
+        return [...document.querySelectorAll(selector)].filter(node =>
+            latest && !!(latest.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING));
+    };
+    let state = window[KEY];
+    if (!state) {
+        state = {pending: new Map(), last: new Map(), observer: null};
+        const capture = () => {
+            for (const node of afterLastUser()) {
+                const record = read(node);
+                if (!record) continue;
+                const signature = record.html;
+                if (state.last.get(record.id) === signature) continue;
+                state.last.set(record.id, signature);
+                state.pending.set(record.id, record);
+            }
+            while (state.last.size > 128) state.last.delete(state.last.keys().next().value);
+            while (state.pending.size > 32) state.pending.delete(state.pending.keys().next().value);
+        };
+        state.observer = new MutationObserver(mutations => {
+            if (mutations.some(m => {
+                const target = m.target.nodeType === Node.ELEMENT_NODE ? m.target : m.target.parentElement;
+                return target && (target.closest?.(selector) || target.querySelector?.(selector) ||
+                    target.closest?.(userSelector) || target.querySelector?.(userSelector));
+            })) capture();
+        });
+        state.observer.observe(document.body, {subtree:true, childList:true, characterData:true, attributes:true,
+            attributeFilter:['class','href','style','hidden']});
+        window[KEY] = state;
+        capture();
+    }
+    const changes = [...state.pending.values()];
+    state.pending.clear();
+    return changes;
+}"""
 IDLE_RELOAD_MIN_SECONDS = 30.0 * 60.0
 IDLE_RELOAD_MAX_SECONDS = 60.0 * 60.0
 STALL_INITIAL_RELOAD_SECONDS = 60.0
@@ -594,6 +684,25 @@ class ChatGPTWeb:
             rendered = [html_to_markdown(blocks.nth(i).inner_html()) for i in range(blocks.count())]
             return '\n\n'.join(part for part in rendered if part.strip()) or None
         return None
+
+    def observed_assistant_changes(self, session: WebSession) -> list[dict[str, Any]]:
+        """Drain changed block snapshots from the current response DOM."""
+        result = session.page.evaluate(ACP_STREAM_OBSERVER_SCRIPT)
+        return [item for item in result if isinstance(item, dict)] if isinstance(result, list) else []
+
+    def final_assistant_blocks(self, session: WebSession, message_id: str) -> dict[str, Any] | None:
+        """Retrieve the settled response's HTML blocks by exact DOM message ID."""
+        result = session.page.evaluate(ACP_STREAM_OBSERVER_SCRIPT, {'finalId': message_id})
+        return result if isinstance(result, dict) and result.get('id') == message_id else None
+
+    def visible_assistant_message_ids(self, session: WebSession) -> set[str]:
+        """Assistant IDs actually mounted in the transcript (not hidden interim nodes)."""
+        values = session.page.evaluate("""() => Array.from(document.querySelectorAll(
+            '[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"]'
+        )).map(node => node.getAttribute('data-message-id') ||
+            (node.getAttribute('data-chatgpt-search-message-ids') || '').trim().split(/\\s+/)[0]
+        ).filter(Boolean)""")
+        return set(values) if isinstance(values, list) else set()
 
     def latest_json_candidates(self, session: WebSession) -> tuple[str | None, list[str]]:
         snapshot = self.latest_assistant_snapshot(session)

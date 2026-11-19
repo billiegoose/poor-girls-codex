@@ -233,16 +233,23 @@ class AcpPresentationTests(unittest.TestCase):
             self.session.tool_request(call)
         self.assertEqual(self.events()[-1]['params']['update']['status'], 'failed')
 
-    def test_watcher_callback_preserves_markdown(self):
+    def test_watcher_callback_reconstructs_from_dom_not_original_api_markdown(self):
         web = WebSession('root', 'Root', mock.Mock())
         self.session.web = web
         self.session.turn = acp.Turn(3, 'Task')
         interface = mock.Mock()
         interface.latest_assistant_snapshot.return_value = AssistantSnapshot('m1', (), 'Title\nAnswer')
-        interface.markdown_from_assistant_snapshot.return_value = '## Title\n\n**Answer**'
+        interface.final_assistant_blocks.return_value = {
+            'id': 'm1', 'html': '<h2>Title</h2><p><strong>Answer</strong></p>',
+            'blocks': [{'html': '<h2>Title</h2>', 'text': 'Title'},
+                       {'html': '<p><strong>Answer</strong></p>', 'text': 'Answer'}],
+        }
         self.session.complete_from_watcher(interface, web, 'Title\nAnswer')
-        self.assertEqual(self.events()[-2]['params']['update']['content']['text'], '## Title\n\n**Answer**')
+        self.assertEqual([event['params']['update']['content']['text'] for event in self.events()[:-1]],
+                         ['## Title', '\n\n**Answer**'])
         self.assertEqual(self.events()[-1]['result']['stopReason'], 'end_turn')
+        interface.markdown_from_assistant_snapshot.assert_not_called()
+        interface.fetch_conversation_payload.assert_not_called()
         self.assertIsNone(self.session.turn)
 
     def test_watcher_callback_does_not_use_markdown_from_stale_node(self):
@@ -264,6 +271,167 @@ class AcpPresentationTests(unittest.TestCase):
         with mock.patch('sys.stderr', io.StringIO()):
             self.session.complete_from_watcher(interface, web, 'Answer')
         self.assertEqual(self.events()[-2]['params']['update']['content']['text'], 'Answer')
+
+
+class AcpStreamingTests(unittest.TestCase):
+    def setUp(self):
+        self.output = io.StringIO()
+        self.server = acp.AcpServer(writer=self.output)
+        self.session = acp.AcpSession(self.server, 'stream-session', '.')
+        self.server.sessions[self.session.session_id] = self.session
+        self.session.turn = acp.Turn(70, 'Task', user_id='u1')
+        self.web = WebSession('conversation', 'Root', mock.Mock())
+        self.session.web = self.web
+
+    def messages(self):
+        return [json.loads(line) for line in self.output.getvalue().splitlines()]
+
+    def updates(self):
+        return [event['params']['update'] for event in self.messages()
+                if event.get('method') == 'session/update']
+
+    @staticmethod
+    def block(html, text=''):
+        return {'html': html, 'text': text}
+
+    def test_emit_only_complete_blocks_and_final_block_at_completion(self):
+        title = self.block('<h2>Result</h2>')
+        paragraph = self.block('<p><strong>Passed</strong></p>')
+        table = self.block('<table><tr><th>Test</th><th>Status</th></tr>'
+                           '<tr><td>Unit</td><td>Passed</td></tr></table>')
+        self.session.stream_blocks('a1', [title])
+        self.assertEqual(self.updates(), [])
+        self.session.stream_blocks('a1', [title, self.block('<p>Work in progress</p>')])
+        self.assertEqual([u['content']['text'] for u in self.updates()], ['## Result'])
+        self.session.stream_blocks('a1', [title, paragraph, table])
+        self.assertEqual([u['content']['text'] for u in self.updates()], ['## Result', '\n\n**Passed**'])
+        self.session.stream_blocks('a1', [title, paragraph, table], final=True)
+        expected = '## Result\n\n**Passed**\n\n| Test | Status |\n| --- | --- |\n| Unit | Passed |'
+        self.assertEqual(self.session.turn.streamed_markdown, expected)
+        self.assertEqual(len(self.updates()), 3)
+        self.session.stream_blocks('a1', [title, paragraph, table], final=True)
+        self.assertEqual(len(self.updates()), 3)
+
+    def test_revised_buffered_block_is_never_streamed_prematurely(self):
+        a = self.block('<p>One</p>')
+        changing = self.block('<table><tr><td>Incomplete</td></tr></table>')
+        finished = self.block('<table><tr><td>Complete</td></tr></table>')
+        self.session.stream_blocks('a1', [a, changing])
+        self.assertEqual(self.session.turn.streamed_markdown, 'One')
+        self.session.stream_blocks('a1', [a, finished])
+        self.assertEqual(self.session.turn.streamed_markdown, 'One')
+        self.session.stream_blocks('a1', [a, finished], final=True)
+        self.assertIn('Complete', self.session.turn.streamed_markdown)
+        self.assertNotIn('Incomplete', self.session.turn.streamed_markdown)
+
+    def test_earlier_block_rewritten_disables_stream_instead_of_replaying(self):
+        self.session.stream_blocks('a1', [self.block('<p>First</p>'), self.block('<p>Second</p>')])
+        self.session.stream_blocks('a1', [self.block('<p>Revised</p>'), self.block('<p>Second</p>')])
+        self.assertTrue(self.session.turn.stream_disabled)
+        self.assertEqual([u['content']['text'] for u in self.updates()], ['First'])
+
+    def test_completion_still_emits_new_blocks_after_prior_block_rewrite(self):
+        first = self.block('<p>Original first</p>')
+        second = self.block('<p>Second</p>')
+        self.session.stream_blocks('a1', [first, second])
+        self.session.stream_blocks('a1', [self.block('<p>Changed first</p>'), second])
+        self.assertTrue(self.session.turn.stream_disabled)
+        self.session.stream_blocks('a1', [self.block('<p>Changed first</p>'), second], final=True)
+        self.assertEqual([u['content']['text'] for u in self.updates()],
+                         ['Original first', '\n\nSecond'])
+        self.assertEqual(self.session.turn.streamed_markdown,
+                         'Original first\n\nSecond')
+
+    def test_tool_request_is_not_streamed_and_second_message_is_excluded(self):
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.latest_user_message.return_value = ('u1', 'Task')
+        interface.observed_assistant_changes.return_value = [
+            {'id': 'tool', 'text': 'JSON\n{', 'blocks': [self.block('<pre>{</pre>')]},
+            {'id': 'a1', 'text': 'Ready\nPassed', 'blocks': [
+                self.block('<h2>Ready</h2>'), self.block('<p>Passed</p>')]},
+        ]
+        self.session.observe_stream(interface)
+        self.assertEqual([u['content']['text'] for u in self.updates()], ['## Ready'])
+        interface.fetch_conversation_payload.assert_not_called()
+        self.session.stream_blocks('a2', [self.block('<p>Another</p>'), self.block('<p>Final</p>')])
+        self.assertTrue(self.session.turn.stream_disabled)
+
+    def test_cancellation_never_streams_more(self):
+        self.session.turn.cancelled = True
+        self.session.stream_blocks('a1', [self.block('<p>Hi</p>')], final=True)
+        self.assertEqual(self.updates(), [])
+
+    def test_completion_uses_dom_only_when_optional_api_fails(self):
+        interface = mock.Mock(spec=ChatGPTWeb)
+        record = {'id': 'a1', 'html': '<h2>Heading</h2><p>Content</p>',
+                  'blocks': [self.block('<h2>Heading</h2>'), self.block('<p>Content</p>')]}
+        interface.final_assistant_blocks.return_value = record
+        interface.fetch_conversation_payload.side_effect = RuntimeError('429')
+        with mock.patch('sys.stderr', io.StringIO()):
+            self.session.finish_dom_response(interface, self.web, 'Heading Content', 'a1')
+        self.assertEqual([u['content']['text'] for u in self.updates()], ['## Heading', '\n\nContent'])
+        self.assertEqual(self.messages()[-1]['result']['stopReason'], 'end_turn')
+        self.assertFalse(any('Updated complete response' in str(u) for u in self.updates()))
+
+    def test_difference_writes_reproducible_diagnostic_case(self):
+        import tempfile
+        from pathlib import Path
+        from acp_markdown_diagnostics import save_markdown_regression
+        source = '<h2>Heading</h2><p><strong>Bold</strong></p>'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = save_markdown_regression('## Heading\n\n**Bold**',
+                                            'Heading\n\nBold', source,
+                                            base_dir=Path(tmp))
+            self.assertTrue(path.is_file())
+            import gzip
+            with gzip.open(path.with_name(path.name.removeprefix('test_').removesuffix('.py') + '.json.gz'), 'rt') as fixture:
+                data = json.load(fixture)
+            self.assertEqual(data['reconstructed_markdown'], '## Heading\n\n**Bold**')
+            self.assertGreater(data['difference_percent'], 0)
+            self.assertEqual(path, save_markdown_regression('## Heading\n\n**Bold**',
+                'Heading\n\nBold', source, base_dir=Path(tmp)))
+
+    def test_generated_markdown_regression_is_runnable(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from acp_markdown_diagnostics import save_markdown_regression
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / 'markdown_regressions'
+            test_file = save_markdown_regression('## Title\n\n**Bold**', '',
+                '<h2>Title</h2><p><strong>Bold</strong></p>', base_dir=output_dir)
+            result = subprocess.run([__import__('sys').executable, '-m', 'unittest',
+                'discover', '-s', str(output_dir), '-p', test_file.name, '-q'],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output_dir.stat().st_mode & 0o777, 0o700)
+            fixture = next(output_dir.glob('*.json.gz'))
+            self.assertEqual(fixture.stat().st_mode & 0o777, 0o600)
+
+    def test_api_diagnostic_diff_does_not_replace_dom_answer(self):
+        import tempfile
+        from pathlib import Path
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.final_assistant_blocks.return_value = {
+            'id': 'a1', 'html': '<p>Plain</p>', 'blocks': [self.block('<p>Plain</p>')]}
+        interface.fetch_conversation_payload.return_value = {
+            'current_node': 'a1', 'mapping': {
+                'a1': {'message': {'id': 'a1', 'author': {'role': 'assistant'},
+                    'content': {'content_type': 'text', 'parts': ['**Plain**']}, 'metadata': {}}},
+            }}
+        with tempfile.TemporaryDirectory() as tmp:
+            from acp_markdown_diagnostics import save_markdown_regression as original
+            def save(a, b, c):
+                return original(a, b, c, base_dir=Path(tmp))
+            with mock.patch('acp_markdown_diagnostics.save_markdown_regression', side_effect=save):
+                self.session.finish_dom_response(interface, self.web, 'Plain', 'a1')
+            outputs = [u['content']['text'] for u in self.updates()]
+            self.assertEqual(outputs[0], 'Plain')
+            self.assertIn('% of Markdown reconstructed differently', outputs[1])
+            self.assertIn('unit test file', outputs[1])
+            self.assertNotIn('Updated complete response:', ''.join(outputs))
+            self.assertEqual(interface.fetch_conversation_payload.call_count, 1)
+
 
 
 if __name__ == '__main__':

@@ -14,7 +14,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
@@ -23,7 +23,7 @@ from acp_session_store import AcpSessionStore
 from acp_tool_display import acp_content, display_input, display_name, display_output, display_title
 from chatgpt_web import (
     ChatGPTWeb, DEFAULT_CDP_URL, DEFAULT_SETTLE_SECONDS, THINKING_EFFORTS,
-    WebSession, WebSessionWatcher,
+    WebSession, WebSessionWatcher, raw_assistant_markdown,
 )
 
 
@@ -63,6 +63,10 @@ class Turn:
     cancelled: bool = False
     completion_candidate: tuple[str, str] | None = None
     completion_deadline: float = 0.0
+    streamed_blocks: list[str] = field(default_factory=list)
+    streamed_message_id: str | None = None
+    streamed_markdown: str = ''
+    stream_disabled: bool = False
 
 
 class AcpSession:
@@ -127,6 +131,121 @@ class AcpSession:
             + 'Requests outside this session tree are ignored.\n\n'
             + '---\n\nUser request:\n' + task
         )
+
+    @staticmethod
+    def _tool_code_candidate(text: str) -> bool:
+        """Do not forward a partially rendered tool request as ordinary prose."""
+        return text.lstrip().lower().startswith(('json', '```', '~~~', '{', '['))
+
+    def stream_blocks(self, message_id: str, blocks: list[dict[str, str]], *, final: bool = False) -> None:
+        """Append only completed semantic HTML blocks to ACP as Markdown.
+
+        The newest block is mutable, so it is withheld until a following block
+        appears, or until the watcher confirms completion. Already published
+        blocks are compared against each new DOM snapshot; they are never sent
+        twice or rewritten after publication.
+        """
+        from acp_markdown import html_to_markdown
+        turn = self.turn
+        if turn is None or turn.cancelled:
+            return
+        if turn.streamed_message_id not in (None, message_id):
+            turn.stream_disabled = True
+            return
+        converted: list[str] = []
+        for block in blocks:
+            if not isinstance(block, dict) or not isinstance(block.get('html'), str):
+                return
+            converted.append((html_to_markdown(block['html']) or str(block.get('text') or '')).strip())
+        changed_prefix = converted[:len(turn.streamed_blocks)] != turn.streamed_blocks
+        if changed_prefix and not turn.stream_disabled:
+            turn.stream_disabled = True
+            print('  [acp] previously streamed DOM block changed after publication', file=sys.stderr)
+        if turn.stream_disabled and not final:
+            return
+        # At terminal completion, publish only *new* blocks even if an older
+        # published block was rewritten. ACP can't retract the older block, but
+        # we shouldn't also truncate the remainder of the verified response.
+        end = len(converted) if final else max(0, len(converted) - 1)
+        for markdown in converted[len(turn.streamed_blocks):end]:
+            if markdown:
+                delta = ('\n\n' if turn.streamed_markdown else '') + markdown
+                self.server.update(self.session_id, {
+                    'sessionUpdate': 'agent_message_chunk',
+                    'content': {'type': 'text', 'text': delta},
+                })
+                turn.streamed_markdown += delta
+            turn.streamed_blocks.append(markdown)
+            turn.streamed_message_id = message_id
+
+    def observe_stream(self, interface: ChatGPTWeb) -> None:
+        turn, web = self.turn, self.web
+        if turn is None or turn.cancelled or web is None:
+            return
+        self.refresh_turn_user_id(interface)
+        latest = interface.latest_user_message(web)
+        if (turn.user_id is None or latest is None or latest[0] != turn.user_id
+            or web.pending_responses or web.retire_requested):
+            return
+        try:
+            changes = interface.observed_assistant_changes(web)
+        except Exception as exc:
+            print(f'  [acp] DOM stream unavailable: {exc}', file=sys.stderr)
+            return
+        for change in changes:
+            if (not isinstance(change.get('id'), str) or
+                self._tool_code_candidate(str(change.get('text', '')))):
+                continue
+            self.stream_blocks(change['id'], change.get('blocks') or [])
+
+    def finish_dom_response(self, interface: ChatGPTWeb, web: WebSession,
+                            text: str, message_id: str | None) -> None:
+        """Finalize from the identity-checked DOM; use API only for diagnostics."""
+        turn = self.turn
+        if turn is None or turn.cancelled:
+            return
+        final_html = ''
+        if message_id:
+            try:
+                record = interface.final_assistant_blocks(web, message_id)
+                if isinstance(record, dict):
+                    final_html = record.get('html', '') if isinstance(record.get('html'), str) else ''
+                    blocks = record.get('blocks')
+                    if isinstance(blocks, list):
+                        self.stream_blocks(message_id, blocks, final=True)
+            except Exception as exc:
+                print(f'  [acp] final DOM block extraction failed: {exc}', file=sys.stderr)
+        if not turn.streamed_markdown:
+            # A missing/unsupported DOM structure must not suppress the answer.
+            # This fallback uses only the verified terminal DOM text, never API.
+            from acp_markdown import html_to_markdown
+            fallback = html_to_markdown(final_html) if final_html else ''
+            self.server.update(self.session_id, {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': fallback or text},
+            })
+            turn.streamed_markdown = fallback or text
+        # One authenticated backend lookup after the visible answer is flushed.
+        # Failure is nonfatal and never replaces/replays DOM-derived Markdown.
+        if message_id and final_html and isinstance(interface, ChatGPTWeb):
+            try:
+                from acp_markdown_diagnostics import difference_percent, save_markdown_regression
+                payload = interface.fetch_conversation_payload(web.conversation_id)
+                original_md = raw_assistant_markdown(payload, message_id)
+                if original_md is not None:
+                    discrepancy = difference_percent(original_md, turn.streamed_markdown)
+                    if discrepancy:
+                        test_file = save_markdown_regression(original_md, turn.streamed_markdown, final_html)
+                        self.server.update(self.session_id, {
+                            'sessionUpdate': 'agent_message_chunk',
+                            'content': {'type': 'text', 'text': (
+                                f'\n\n({discrepancy:g}% of Markdown reconstructed differently. '
+                                f'See [unit test file]({test_file}) to investigate.)')},
+                        })
+            except Exception as exc:
+                print(f'  [acp] optional Markdown diagnostic failed: {exc}', file=sys.stderr)
+        self.server.respond(turn.request_id, {'stopReason': 'end_turn'})
+        self.turn = None
 
     def tool_request(self, request: Any, **kwargs: Any) -> Any:
         calls, _, _, _ = pgc.request_calls(request)
@@ -246,37 +365,35 @@ class AcpSession:
             interface.submit(self.web, browser_prompt)
             self.watcher.note_forward_progress(self.web, time.monotonic())
 
-    def complete(self, text: str, *, markdown: str | None = None) -> None:
+    def complete(self, text: str) -> None:
+        """Legacy plain-text completion when no matching DOM snapshot is available."""
         turn = self.turn
         if turn is None or turn.cancelled or not text.strip():
-            # A newly mounted assistant node can be empty even after ChatGPT
-            # hides its Stop button. Never acknowledge an empty ACP answer.
             return
-        self.server.update(self.session_id, {
-            'sessionUpdate': 'agent_message_chunk',
-            'content': {'type': 'text', 'text': markdown if isinstance(markdown, str) and markdown.strip() else text},
-        })
+        if not turn.streamed_markdown:
+            self.server.update(self.session_id, {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': text},
+            })
+            turn.streamed_markdown = text
         self.server.respond(turn.request_id, {'stopReason': 'end_turn'})
         self.turn = None
 
     def complete_from_watcher(self, interface: ChatGPTWeb, web: WebSession, text: str) -> None:
-        """Preserve formatting for the watcher's already-confirmed terminal answer.
+        """Finish an already validated terminal response using only its DOM."""
+        if self.turn is None or self.web is not web:
+            return
+        snapshot = None
+        try:
+            snapshot = interface.latest_assistant_snapshot(web)
+        except Exception as exc:
+            print(f'  [acp] final DOM snapshot unavailable: {exc}', file=sys.stderr)
+        if snapshot is not None and snapshot.message_id and snapshot.text == text:
+            self.finish_dom_response(interface, web, text, snapshot.message_id)
+        else:
+            self.complete(text)
 
-        The watcher normally completes ACP before check_completion gets a turn.
-        Only use Markdown from the same visible message as the accepted answer;
-        otherwise retain the original confirmed text.
-        """
-        markdown = None
-        if self.turn is not None and self.web is web:
-            try:
-                snapshot = interface.latest_assistant_snapshot(web)
-                if snapshot is not None and snapshot.message_id and snapshot.text == text:
-                    markdown = interface.markdown_from_assistant_snapshot(web, snapshot)
-            except Exception as exc:
-                print(f'  [acp] Markdown extraction failed: {exc}', file=sys.stderr)
-        self.complete(text, markdown=markdown)
-
-    def check_completion(self, interface: ChatGPTWeb) -> None:
+    def refresh_turn_user_id(self, interface: ChatGPTWeb) -> None:
         turn, web = self.turn, self.web
         if turn is None or web is None:
             return
@@ -296,6 +413,12 @@ class AcpSession:
                 # Do this while generating too, so subsequent tool calls do not
                 # leave the expectation permanently attached to the old turn.
                 turn.user_id = latest[0]
+
+    def check_completion(self, interface: ChatGPTWeb) -> None:
+        turn, web = self.turn, self.web
+        if turn is None or web is None:
+            return
+        self.refresh_turn_user_id(interface)
         if turn.user_id is None or interface.is_generating(web) is True:
             turn.completion_candidate = None
             return
@@ -318,14 +441,7 @@ class AcpSession:
             turn.completion_deadline = now + DEFAULT_SETTLE_SECONDS
             return
         if now >= turn.completion_deadline:
-            # Markdown is presentation-only. Completion remains tied to the
-            # stable, identity-checked plain-text snapshot above.
-            markdown = None
-            try:
-                markdown = interface.markdown_from_assistant_snapshot(web, snapshot)
-            except Exception as exc:
-                print(f'  [acp] Markdown extraction failed: {exc}', file=sys.stderr)
-            self.complete(result[0], markdown=markdown)
+            self.finish_dom_response(interface, web, result[0], snapshot.message_id)
 
     def validate_snapshot_request(self, interface: ChatGPTWeb, snapshot: Any) -> bool:
         return interface.valid_request_from_snapshot(snapshot, self.validate) is not None
@@ -663,7 +779,7 @@ class AcpServer:
                         continue
                     try:
                         session.sync_thinking_effort()
-                        self.in_workspace(session, lambda: (session.watcher.step(), session.check_completion(interface)))
+                        self.in_workspace(session, lambda: (session.observe_stream(interface), session.watcher.step(), session.check_completion(interface)))
                     except Exception as exc:
                         print(f'  [acp:{session.session_id}] watcher error: {exc}', file=sys.stderr)
                         # Retain the active turn: transient browser errors may recover.

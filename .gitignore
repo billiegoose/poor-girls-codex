@@ -1,3 +1,6 @@
 .venv/
 __pycache__/
 *.pyc
+
+# Captured ChatGPT responses may contain private conversation content.
+tests/markdown_regressions/
