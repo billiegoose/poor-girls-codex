@@ -232,6 +232,28 @@ class ChatGPTWebTests(unittest.TestCase):
             mock.call.click_send('element => element.click()'),
         ])
 
+    def test_image_only_submission_uploads_before_waiting_for_enabled_send(self) -> None:
+        interface = web.ChatGPTWeb()
+        session = web.WebSession('root', 'Root', mock.Mock())
+        image = web.ImageAttachment('acp-image-1.png', 'image/png', b'pixels')
+        interface.set_composer_text = mock.Mock()
+        interface.composer_text = mock.Mock(return_value='')
+        button = mock.Mock()
+        button.count.return_value = 1
+        button.last.is_enabled.return_value = False
+        interface.send_button = mock.Mock(return_value=button)
+
+        def upload(*args):
+            button.last.is_enabled.return_value = True
+
+        interface.attach_images = mock.Mock(side_effect=upload)
+        interface.submit(session, '', images=(image,))
+
+        interface.attach_images.assert_called_once_with(session, (image,))
+        interface.set_composer_text.assert_called_once_with(session, '')
+        button.last.evaluate.assert_called_once_with('element => element.click()')
+        session.page.bring_to_front.assert_not_called()
+
     def test_launch_chrome_for_cdp_uses_dedicated_profile_and_debugging_flags(self) -> None:
         with (
             mock.patch.object(web.Path, 'home', return_value=web.Path('/Users/tester')),
@@ -639,12 +661,16 @@ class ChatGPTWebTests(unittest.TestCase):
         interface.wait_for_started_conversation = mock.Mock()
         interface.describe_page = mock.Mock(return_value=('created', 'Created'))
 
-        root = interface.create_root_conversation('BOOTSTRAP', thinking_effort='high')
+        images = (web.ImageAttachment('acp-image-1.png', 'image/png', b'pixels'),)
+        root = interface.create_root_conversation('BOOTSTRAP', thinking_effort='high', images=images)
         self.assertEqual(interface.submit.call_args.args[0].thinking_effort, 'high')
+        self.assertEqual(interface.submit.call_args.args[1], 'BOOTSTRAP')
+        self.assertEqual(interface.submit.call_args.kwargs, {'images': images})
         self.assertEqual(root.thinking_effort, 'high')
         root.page.context = context
         child = interface.create_conversation(origin=root, label='Child', prompt='TASK')
         self.assertEqual(interface.submit.call_args.args[0].thinking_effort, 'high')
+        self.assertEqual(interface.submit.call_args.kwargs, {})
         self.assertEqual(child.thinking_effort, 'high')
 
     def test_conversation_start_waits_through_local_url_and_assistant_hydration(self) -> None:

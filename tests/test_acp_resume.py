@@ -13,7 +13,7 @@ from unittest import mock
 
 import acp_server as acp
 from acp_session_store import AcpSessionStore
-from chatgpt_web import ConversationProtocolState, WebSession
+from chatgpt_web import ConversationProtocolState, ImageAttachment, WebSession
 
 
 class AcpResumeTests(unittest.TestCase):
@@ -77,7 +77,8 @@ class AcpResumeTests(unittest.TestCase):
         next_server = self.make_server()
         self.assertIn('result', self.resume(next_server, original.session_id))
         recovered = next_server.sessions[original.session_id]
-        recovered.turn = acp.Turn(13, 'Continue')
+        images = (ImageAttachment('acp-image-1.png', 'image/png', b'pixels'),)
+        recovered.turn = acp.Turn(13, 'Continue', images=images)
         reopened = WebSession('original-chat-id', 'Original', mock.Mock())
         browser2 = mock.Mock()
         browser2.open_conversation.return_value = reopened
@@ -95,7 +96,7 @@ class AcpResumeTests(unittest.TestCase):
             self.assertEqual(watcher.note_forward_progress.call_count, 2)
         browser2.open_conversation.assert_called_once_with('original-chat-id')
         browser2.create_root_conversation.assert_not_called()
-        browser2.submit.assert_called_once_with(reopened, 'Continue')
+        browser2.submit.assert_called_once_with(reopened, 'Continue', images=images)
         self.assertEqual(recovered.turn.previous_user_id, 'previous-user')
         self.assertEqual(reopened.seen_fingerprints, {'prior-fingerprint'})
 

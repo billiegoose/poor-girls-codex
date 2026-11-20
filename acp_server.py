@@ -6,6 +6,8 @@ exclusively for newline-delimited JSON-RPC; diagnostics go to stderr.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import queue
@@ -23,7 +25,8 @@ from acp_session_store import AcpSessionStore
 from acp_tool_display import acp_content, display_input, display_name, display_output, display_title
 from chatgpt_web import (
     ChatGPTWeb, DEFAULT_CDP_URL, DEFAULT_SETTLE_SECONDS, THINKING_EFFORTS,
-    WebSession, WebSessionWatcher, raw_assistant_markdown,
+    IMAGE_MIME_TYPES, MAX_IMAGE_BYTES, MAX_IMAGE_BATCH_BYTES, ImageAttachment,
+    WebSession, WebSessionWatcher, image_attachment_from_bytes, raw_assistant_markdown,
 )
 
 
@@ -67,6 +70,7 @@ class Turn:
     streamed_message_id: str | None = None
     streamed_markdown: str = ''
     stream_disabled: bool = False
+    images: tuple[ImageAttachment, ...] = ()
 
 
 class AcpSession:
@@ -346,6 +350,7 @@ class AcpSession:
             web = interface.create_root_conversation(
                 self.bootstrap(browser_prompt),
                 thinking_effort=self.thinking_effort,
+                images=self.turn.images,
                 should_abort=lambda: (
                     self.server.stopping.is_set() or self.closing
                     or self.turn is None or self.turn.cancelled
@@ -362,7 +367,10 @@ class AcpSession:
                 raise RuntimeError('ChatGPT is still generating the previous response')
             latest = interface.latest_user_message(self.web)
             self.turn.previous_user_id = latest[0] if latest else None
-            interface.submit(self.web, browser_prompt)
+            if self.turn.images:
+                interface.submit(self.web, browser_prompt, images=self.turn.images)
+            else:
+                interface.submit(self.web, browser_prompt)
             self.watcher.note_forward_progress(self.web, time.monotonic())
 
     def complete(self, text: str) -> None:
@@ -552,15 +560,41 @@ class AcpServer:
         return params
 
     @staticmethod
-    def prompt_text(prompt: Any) -> str:
+    def prompt_content(prompt: Any) -> tuple[str, tuple[ImageAttachment, ...]]:
         if not isinstance(prompt, list) or not prompt:
-            raise ValueError('prompt must contain at least one text block')
+            raise ValueError('prompt must contain at least one text or image block')
         fragments = []
+        images = []
+        total_bytes = 0
         for block in prompt:
-            if not isinstance(block, dict) or block.get('type') != 'text' or not isinstance(block.get('text'), str):
-                raise ValueError('PGC ACP currently supports text prompt blocks only')
-            fragments.append(block['text'])
-        return '\n'.join(fragments)
+            if not isinstance(block, dict):
+                raise ValueError('prompt blocks must be objects')
+            if block.get('type') == 'text':
+                if not isinstance(block.get('text'), str):
+                    raise ValueError('text prompt blocks require a text string')
+                fragments.append(block['text'])
+            elif block.get('type') == 'image':
+                mime_type, data = block.get('mimeType'), block.get('data')
+                if not isinstance(mime_type, str) or mime_type not in IMAGE_MIME_TYPES.values():
+                    raise ValueError('image prompt blocks require a PNG, JPEG, GIF, or WebP mimeType')
+                if not isinstance(data, str):
+                    raise ValueError('image prompt blocks require base64 data')
+                if len(data) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+                    raise ValueError('image prompt block exceeds 20 MiB')
+                try:
+                    decoded = base64.b64decode(data, validate=True)
+                except (ValueError, binascii.Error):
+                    raise ValueError('image prompt block contains invalid base64 data') from None
+                total_bytes += len(decoded)
+                if total_bytes > MAX_IMAGE_BATCH_BYTES:
+                    raise ValueError('total image attachment size exceeds 40 MiB')
+                extension = next(ext for ext, mime in IMAGE_MIME_TYPES.items() if mime == mime_type)
+                images.append(image_attachment_from_bytes(
+                    f'acp-image-{len(images) + 1}{extension}', mime_type, decoded,
+                ))
+            else:
+                raise ValueError('PGC ACP supports text and image prompt blocks only')
+        return '\n'.join(fragments), tuple(images)
 
     def handle(self, message: Any) -> None:
         if not isinstance(message, dict) or message.get('jsonrpc') != '2.0' or not isinstance(message.get('method'), str):
@@ -585,7 +619,10 @@ class AcpServer:
                 self.initialized = True
                 self.respond(request_id, {
                     'protocolVersion': 1,
-                    'agentCapabilities': {'sessionCapabilities': {'close': {}, 'resume': {}}},
+                    'agentCapabilities': {
+                        'sessionCapabilities': {'close': {}, 'resume': {}},
+                        'promptCapabilities': {'image': True},
+                    },
                     'agentInfo': {'name': 'poor-girls-codex', 'title': "Poor Girl's Codex", 'version': '0.1.0'},
                     'authMethods': [],
                 })
@@ -667,7 +704,8 @@ class AcpServer:
                 if session.turn is not None:
                     self.error(request_id, -32000, 'A prompt is already running in this session')
                     return
-                session.turn = Turn(request_id, self.prompt_text(params.get('prompt')))
+                prompt, images = self.prompt_content(params.get('prompt'))
+                session.turn = Turn(request_id, prompt, images=images)
                 self.jobs.put(('prompt', session.session_id))
                 self.ensure_worker()
                 return

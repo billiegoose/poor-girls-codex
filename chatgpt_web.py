@@ -192,6 +192,22 @@ class ImageAttachment:
     data: bytes
 
 
+def image_attachment_from_bytes(name: str, mime_type: str, data: bytes) -> ImageAttachment:
+    if mime_type not in IMAGE_MIME_TYPES.values():
+        raise ValueError('image attachments support PNG, JPEG, GIF, and WebP files')
+    if not 0 < len(data) <= MAX_IMAGE_BYTES:
+        raise ValueError(f'image must be between 1 byte and {MAX_IMAGE_BYTES} bytes')
+    signatures = {
+        'image/png': data.startswith(bytes.fromhex('89504e470d0a1a0a')),
+        'image/jpeg': data.startswith(bytes.fromhex('ffd8ff')),
+        'image/gif': data.startswith((b'GIF87a', b'GIF89a')),
+        'image/webp': data[:4] == b'RIFF' and data[8:12] == b'WEBP',
+    }
+    if not signatures[mime_type]:
+        raise ValueError(f'image content does not match its {mime_type} MIME type')
+    return ImageAttachment(name, mime_type, data)
+
+
 def load_image_attachment(path_text: str) -> ImageAttachment:
     path = Path(path_text).expanduser()
     mime_type = IMAGE_MIME_TYPES.get(path.suffix.lower())
@@ -205,15 +221,7 @@ def load_image_attachment(path_text: str) -> ImageAttachment:
     data = path.read_bytes()
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError(f'image exceeds {MAX_IMAGE_BYTES} bytes')
-    signatures = {
-        'image/png': data.startswith(bytes.fromhex('89504e470d0a1a0a')),
-        'image/jpeg': data.startswith(bytes.fromhex('ffd8ff')),
-        'image/gif': data.startswith((b'GIF87a', b'GIF89a')),
-        'image/webp': data[:4] == b'RIFF' and data[8:12] == b'WEBP',
-    }
-    if not signatures[mime_type]:
-        raise ValueError(f'image content does not match its {path.suffix} extension')
-    return ImageAttachment(path.name, mime_type, data)
+    return image_attachment_from_bytes(path.name, mime_type, data)
 
 
 @dataclass
@@ -1405,6 +1413,10 @@ class ChatGPTWeb:
         if session.thinking_effort is not None:
             self.set_thinking_effort(session, session.thinking_effort)
         self.set_composer_text(session, text)
+        # An image-only prompt cannot enable Send until its upload is staged.
+        images_staged = bool(images) and not text.strip()
+        if images_staged:
+            self.attach_images(session, images)
 
         def send_button():
             return self.send_button(session.page)
@@ -1464,7 +1476,8 @@ class ChatGPTWeb:
                 )
 
         if images:
-            self.attach_images(session, images)
+            if not images_staged:
+                self.attach_images(session, images)
             image_deadline = time.monotonic() + SUBMIT_SETTLE_TIMEOUT_SECONDS
             while True:
                 button = send_button()
@@ -1527,6 +1540,7 @@ class ChatGPTWeb:
         emulate_active: bool = False,
         should_abort: Callable[[], bool] | None = None,
         thinking_effort: str | None = None,
+        images: tuple[ImageAttachment, ...] = (),
     ) -> WebSession:
         page = context.new_page()
         self.instrument_conversations_responses(page)
@@ -1541,7 +1555,10 @@ class ChatGPTWeb:
                 '', label or 'new chat', page, cdp_session=cdp_session,
                 thinking_effort=thinking_effort,
             )
-            self.submit(pending, prompt)
+            if images:
+                self.submit(pending, prompt, images=images)
+            else:
+                self.submit(pending, prompt)
             # ChatGPT may stay at /c/local-chatgpt:... while saving the first
             # turn. Wait for a persistent ID and assistant activity together.
             # ACP can cancel this longer readiness window between polls.
@@ -1581,6 +1598,7 @@ class ChatGPTWeb:
     def create_root_conversation(
         self, prompt: str, *, should_abort: Callable[[], bool] | None = None,
         thinking_effort: str | None = None,
+        images: tuple[ImageAttachment, ...] = (),
     ) -> WebSession:
         if self._browser is None:
             raise RuntimeError('chatgpt-web is not connected')
@@ -1590,6 +1608,7 @@ class ChatGPTWeb:
         return self._create_conversation(
             contexts[0], label=None, prompt=prompt, should_abort=should_abort,
             thinking_effort=thinking_effort,
+            images=images,
         )
 
     def open_conversation(self, conversation_id: str) -> WebSession:

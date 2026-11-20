@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -12,7 +13,7 @@ from unittest import mock
 
 import acp_server as acp
 from acp_session_store import AcpSessionStore
-from chatgpt_web import AssistantSnapshot, WebSession, WebSessionWatcher
+from chatgpt_web import AssistantSnapshot, ImageAttachment, WebSession, WebSessionWatcher
 
 
 class AcpServerTests(unittest.TestCase):
@@ -46,7 +47,10 @@ class AcpServerTests(unittest.TestCase):
         session_id = self.new_session()
         messages = self.messages()
         self.assertEqual(messages[0]['result']['protocolVersion'], 1)
-        self.assertEqual(messages[0]['result']['agentCapabilities'], {'sessionCapabilities': {'close': {}, 'resume': {}}})
+        self.assertEqual(messages[0]['result']['agentCapabilities'], {
+            'sessionCapabilities': {'close': {}, 'resume': {}},
+            'promptCapabilities': {'image': True},
+        })
         self.assertEqual(messages[1]['result']['sessionId'], session_id)
         self.assertEqual(self.server.sessions[session_id].cwd, str(Path(self.directory.name).resolve()))
         self.assertIsNone(self.server.worker)
@@ -205,13 +209,103 @@ class AcpServerTests(unittest.TestCase):
 
     def test_rejects_unsupported_prompt_content_without_starting_turn(self):
         session_id = self.new_session()
-        self.server.handle({
-            'jsonrpc': '2.0', 'id': 2, 'method': 'session/prompt',
-            'params': {'sessionId': session_id, 'prompt': [{'type': 'image', 'data': 'abc'}]},
-        })
-        self.assertEqual(self.messages()[-1]['error']['code'], -32602)
-        self.assertIsNone(self.server.sessions[session_id].turn)
-        self.assertIsNone(self.server.worker)
+        png = base64.b64encode(bytes.fromhex('89504e470d0a1a0a')).decode()
+        for prompt in (
+            None, [], {}, [None],
+            [{'type': 'audio', 'data': 'abc', 'mimeType': 'audio/wav'}],
+            [{'type': 'resource', 'resource': {'text': 'hello'}}],
+            [{'type': 'resource_link', 'uri': 'file:///tmp/picture.png'}],
+            [{'type': 'text', 'text': 1}],
+            [{'type': 'image', 'data': png}],
+            [{'type': 'image', 'data': png, 'mimeType': []}],
+            [{'type': 'image', 'data': png, 'mimeType': 'image/svg+xml'}],
+            [{'type': 'image', 'data': None, 'mimeType': 'image/png'}],
+            [{'type': 'image', 'data': '', 'mimeType': 'image/png'}],
+            [{'type': 'image', 'data': '%%%%', 'mimeType': 'image/png'}],
+            [{'type': 'image', 'data': '☃', 'mimeType': 'image/png'}],
+            [{'type': 'image', 'data': png, 'mimeType': 'image/jpeg'}],
+            [{'type': 'text', 'text': 'Valid prefix'}, {'type': 'audio'}],
+        ):
+            with self.subTest(prompt=prompt):
+                self.server.handle({
+                    'jsonrpc': '2.0', 'id': 2, 'method': 'session/prompt',
+                    'params': {'sessionId': session_id, 'prompt': prompt},
+                })
+                self.assertEqual(self.messages()[-1]['error']['code'], -32602)
+                self.assertIsNone(self.server.sessions[session_id].turn)
+                self.assertIsNone(self.server.worker)
+                self.assertTrue(self.server.jobs.empty())
+
+    def test_image_prompts_reach_first_turn_and_image_only_followup(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        png = base64.b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aL1sAAAAASUVORK5CYII='
+        )
+        encoded = base64.b64encode(png).decode()
+        images = tuple(ImageAttachment(f'acp-image-{i}.png', 'image/png', png) for i in (1, 2))
+        image_block = {'type': 'image', 'mimeType': 'image/png', 'data': encoded}
+        browser = mock.Mock()
+        browser.create_root_conversation.return_value = WebSession('root-chat', 'Root', mock.Mock())
+        browser.is_generating.return_value = False
+        browser.latest_user_message.return_value = ('previous-user', 'Earlier question')
+        for request_id, blocks, text, expected_images in (
+            (2, [{'type': 'text', 'text': 'Compare'}, image_block,
+                 {'type': 'text', 'text': 'these images'}, image_block], 'Compare\nthese images', images),
+            (3, [image_block], '', images[:1]),
+        ):
+            with self.subTest(request_id=request_id), mock.patch.object(self.server, 'ensure_worker'):
+                self.server.handle({
+                    'jsonrpc': '2.0', 'id': request_id, 'method': 'session/prompt',
+                    'params': {'sessionId': session_id, 'prompt': blocks},
+                })
+                self.assertEqual(self.server.jobs.get_nowait(), ('prompt', session_id))
+                self.assertEqual(session.turn.prompt, text)
+                self.assertEqual(session.turn.images, expected_images)
+                with mock.patch.object(acp, 'WebSessionWatcher'):
+                    session.start(browser)
+                if request_id == 2:
+                    call = browser.create_root_conversation.call_args
+                    self.assertEqual(call.args, (session.bootstrap(text),))
+                    self.assertEqual(call.kwargs['images'], expected_images)
+                else:
+                    browser.submit.assert_called_once_with(session.web, text, images=expected_images)
+                    self.assertEqual(session.turn.previous_user_id, 'previous-user')
+                self.assertNotIn(encoded, json.dumps(self.session_store.load(session_id)))
+                session.complete('Done')
+
+    def test_accepts_supported_image_formats(self):
+        for mime_type, extension, data in (
+            ('image/png', '.png', bytes.fromhex('89504e470d0a1a0a')),
+            ('image/jpeg', '.jpg', bytes.fromhex('ffd8ff')),
+            ('image/gif', '.gif', b'GIF89a'),
+            ('image/webp', '.webp', b'RIFF0000WEBP'),
+        ):
+            with self.subTest(mime_type=mime_type):
+                text, images = self.server.prompt_content([{
+                    'type': 'image', 'mimeType': mime_type, 'data': base64.b64encode(data).decode(),
+                }])
+                self.assertEqual(text, '')
+                self.assertEqual(images, (ImageAttachment('acp-image-1' + extension, mime_type, data),))
+
+    def test_rejects_image_and_batch_size_limits_before_starting_turn(self):
+        session_id = self.new_session()
+        # Tiny limits exercise both the encoded preflight and decoded-byte limit.
+        with (mock.patch.object(acp, 'MAX_IMAGE_BYTES', 8),
+              mock.patch('chatgpt_web.MAX_IMAGE_BYTES', 8),
+              mock.patch.object(acp, 'MAX_IMAGE_BATCH_BYTES', 15)):
+            for data, count in ((b'GIF89a1234567', 1), (b'GIF89a123', 1), (b'GIF89a12', 2)):
+                with self.subTest(size=len(data), count=count):
+                    block = {'type': 'image', 'mimeType': 'image/gif',
+                             'data': base64.b64encode(data).decode()}
+                    self.server.handle({
+                        'jsonrpc': '2.0', 'id': 2, 'method': 'session/prompt',
+                        'params': {'sessionId': session_id, 'prompt': [block] * count},
+                    })
+                    self.assertEqual(self.messages()[-1]['error']['code'], -32602)
+                    self.assertIsNone(self.server.sessions[session_id].turn)
+                    self.assertIsNone(self.server.worker)
+                    self.assertTrue(self.server.jobs.empty())
 
     def test_first_turn_startup_observes_cancel_close_and_shutdown(self):
         session_id = self.new_session()
