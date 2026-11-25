@@ -342,7 +342,7 @@ class AcpStreamingTests(unittest.TestCase):
         self.assertEqual(self.session.turn.streamed_markdown,
                          'Original first\n\nSecond')
 
-    def test_tool_request_is_not_streamed_and_second_message_is_excluded(self):
+    def test_tool_request_is_not_streamed_and_second_message_is_allowed(self):
         interface = mock.Mock(spec=ChatGPTWeb)
         interface.latest_user_message.return_value = ('u1', 'Task')
         interface.observed_assistant_changes.return_value = [
@@ -354,7 +354,143 @@ class AcpStreamingTests(unittest.TestCase):
         self.assertEqual([u['content']['text'] for u in self.updates()], ['## Ready'])
         interface.fetch_conversation_payload.assert_not_called()
         self.session.stream_blocks('a2', [self.block('<p>Another</p>'), self.block('<p>Final</p>')])
-        self.assertTrue(self.session.turn.stream_disabled)
+        self.assertFalse(self.session.turn.stream_disabled)
+        self.assertEqual(self.session.turn.streamed_message_id, 'a2')
+        self.assertEqual([u['content']['text'] for u in self.updates()],
+                         ['## Ready', '\n\nPassed', '\n\nAnother'])
+
+    def test_multiple_assistant_messages_resume_without_dropping_or_replaying(self):
+        self.session.stream_blocks('first', [self.block('<p>Plan</p>'),
+            self.block('<p>Inspecting</p>')])
+        self.session.stream_blocks('second', [self.block('<p>Found it</p>'),
+            self.block('<p>Fixing it</p>')])
+        self.session.stream_blocks('second', [self.block('<p>Found it</p>'),
+            self.block('<p>Fixing it</p>')], final=True, verified_not_tool=True)
+        self.assertEqual(self.session.turn.streamed_markdown,
+                         'Plan\n\nInspecting\n\nFound it\n\nFixing it')
+        self.assertEqual(len(self.updates()), 4)
+        self.assertEqual(self.session.turn.finished_stream_message_ids, {'first'})
+
+    def test_json_tool_request_between_prose_and_resumed_answer_is_never_emitted(self):
+        request = '{"session":"acp-123","tool":"run","command":"true"}'
+        code = self.block('<pre><code class="language-json">' + request + '</code></pre>')
+        self.session.stream_blocks('before-tool', [
+            self.block('<p>Checking now.</p>'), code])
+        self.session.stream_blocks('before-tool', [
+            self.block('<p>Checking now.</p>'), code], final=True)
+        self.assertEqual(self.session.turn.streamed_markdown, 'Checking now.')
+        self.session.stream_blocks('after-tool', [
+            self.block('<p>Tool completed.</p>'), self.block('<p>Final answer.</p>')],
+            final=True, verified_not_tool=True)
+        self.assertEqual(self.session.turn.streamed_markdown,
+                         'Checking now.\n\nTool completed.\n\nFinal answer.')
+        self.assertNotIn(request, self.session.turn.streamed_markdown)
+
+    def test_json_tool_request_does_not_escape_when_first_block(self):
+        code = self.block('<pre><code class="language-json">' +
+                          '{"session":"abc","calls":[{"tool":"run"}]}' +
+                          '</code></pre>')
+        self.session.stream_blocks('tool', [code, self.block('<p>Trailing text</p>')])
+        self.assertEqual(self.updates(), [])
+        self.session.stream_blocks('next', [self.block('<p>We are back</p>')],
+                                   final=True, verified_not_tool=True)
+        self.assertEqual(self.session.turn.streamed_markdown, 'We are back')
+
+    def test_incomplete_json_fences_are_held_before_pre_markup_exists(self):
+        from acp_server import AcpSession
+        cases = (
+            '```json\n{"session":"abc","tool":"run"}',
+            '```\n{"session":"abc"}',
+            '~~~json\n{"tool":"run"}',
+            'JSON\n{"tool":"run"}',
+            '```json',
+            '```',
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertTrue(AcpSession._possible_tool_block(text, '<div>' + text + '</div>'))
+
+    def test_json_candidate_in_plain_div_cannot_leak_into_stream(self):
+        self.session.stream_blocks('tool', [
+            self.block('<p>Checking</p>'),
+            self.block('<div>```json\n{"session":"abc","tool":"run"}</div>'),
+            self.block('<p>This must not overtake the tool</p>')], final=True)
+        self.assertEqual(self.session.turn.streamed_markdown, 'Checking')
+        self.session.stream_blocks('result', [self.block('<p>Done</p>')],
+                                   final=True, verified_not_tool=True)
+        self.assertEqual(self.session.turn.streamed_markdown, 'Checking\n\nDone')
+
+    def test_finished_non_json_code_fences_stream_without_tool_barrier(self):
+        for code in ('```python\nprint(42)\n```', '```bash\necho ready\n```',
+                     '```\nordinary text\n```'):
+            with self.subTest(code=code):
+                self.assertFalse(acp.AcpSession._possible_tool_block(code, '<div>'+code+'</div>'))
+        block = self.block('<pre><code class="language-python">print(42)</code></pre>')
+        self.session.stream_blocks('code', [block, self.block('<p>Explanation</p>')])
+        self.assertIn('print(42)', self.session.turn.streamed_markdown)
+
+    def test_completed_non_tool_json_example_can_be_streamed(self):
+        sample = self.block('<pre><code class="language-json">{"hello":true}</code></pre>')
+        self.session.stream_blocks('example', [sample, self.block('<p>Explanation</p>')])
+        self.assertIn('"hello":true', self.session.turn.streamed_markdown)
+        self.session.stream_blocks('example', [sample, self.block('<p>Explanation</p>')],
+                                   final=True, verified_not_tool=True)
+        self.assertIn('Explanation', self.session.turn.streamed_markdown)
+
+    def test_terminal_json_example_can_be_released_after_classification(self):
+        code = self.block('<pre><code class="language-json">' +
+                          '{"session":"example","tool":"not-actually-a-tool"}' +
+                          '</code></pre>')
+        self.session.stream_blocks('example', [code])
+        self.assertEqual(self.updates(), [])
+        self.session.stream_blocks('example', [code], final=True, verified_not_tool=True)
+        self.assertIn('not-actually-a-tool', self.session.turn.streamed_markdown)
+
+    def test_later_tool_result_user_turn_resumes_streaming_and_filters_stale_changes(self):
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.latest_user_message.return_value = ('u1', 'Prompt')
+        interface.observed_assistant_changes.return_value = [
+            {'id':'a1', 'userId':'u1', 'text':'First\nSecond', 'blocks': [
+                self.block('<p>First</p>'), self.block('<p>Second</p>')]}]
+        self.session.observe_stream(interface)
+        self.assertEqual(self.session.turn.streamed_markdown, 'First')
+        self.session.turn.user_id = 'u2'
+        interface.latest_user_message.return_value = ('u2', 'Tool result')
+        interface.observed_assistant_changes.return_value = [
+            {'id':'stale', 'userId':'u1', 'text':'Old', 'blocks':[self.block('<p>Old</p>')]},
+            {'id':'a2', 'userId':'u2', 'text':'Next\nDone', 'blocks':[
+                self.block('<p>Next</p>'), self.block('<p>Done</p>')]}]
+        self.session.observe_stream(interface)
+        self.assertEqual(self.session.turn.streamed_markdown,
+                         'First\n\nSecond\n\nNext')
+        self.assertNotIn('Old', self.session.turn.streamed_markdown)
+        self.assertEqual(interface.observed_assistant_changes.call_args.kwargs,
+                         {'user_id':'u2'})
+        self.session.stream_blocks('a2', [self.block('<p>Next</p>'),
+                                          self.block('<p>Done</p>')],
+                                   final=True, verified_not_tool=True)
+        self.assertEqual(self.session.turn.streamed_markdown,
+                         'First\n\nSecond\n\nNext\n\nDone')
+
+    def test_text_fallback_releases_held_terminal_content(self):
+        self.session.stream_blocks('a1', [
+            self.block('<p>Prefix</p>'),
+            self.block('<pre><code class="language-json">{"tool":"example"}</code></pre>')])
+        self.session.turn.streamed_observed_text = 'Prefix\n{"tool":"example"}'
+        self.session.complete('Prefix\n{"tool":"example"}')
+        self.assertIn('"tool":"example"', ''.join(u['content']['text'] for u in self.updates()))
+        self.assertEqual(self.messages()[-1]['result']['stopReason'], 'end_turn')
+
+    def test_terminal_after_other_message_still_emits_correct_response(self):
+        self.session.stream_blocks('a1', [self.block('<p>Preparing</p>'),
+                                          self.block('<p>Working</p>')])
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.final_assistant_blocks.return_value = {
+            'id': 'a2', 'html': '<p>Actually finished</p>',
+            'blocks': [self.block('<p>Actually finished</p>')]}
+        self.session.finish_dom_response(interface, self.web, 'Actually finished', 'a2')
+        self.assertEqual(''.join(u['content']['text'] for u in self.updates()),
+                         'Preparing\n\nWorking\n\nActually finished')
 
     def test_cancellation_never_streams_more(self):
         self.session.turn.cancelled = True

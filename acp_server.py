@@ -10,13 +10,16 @@ import base64
 import binascii
 import json
 import os
+import pickle
 import queue
 import secrets
+import select
 import signal
 import sys
+import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
@@ -70,6 +73,12 @@ class Turn:
     streamed_message_id: str | None = None
     streamed_markdown: str = ''
     stream_disabled: bool = False
+    # A single ACP turn can contain several assistant messages separated by tools.
+    # These cursors are per message, never a turn-wide prohibition on streaming.
+    streamed_snapshot_blocks: list[dict[str, str]] = field(default_factory=list)
+    streamed_observed_text: str = ''
+    streamed_user_id: str | None = None
+    finished_stream_message_ids: set[str] = field(default_factory=set)
     images: tuple[ImageAttachment, ...] = ()
 
 
@@ -91,6 +100,7 @@ class AcpSession:
         self.closing = False
         self.close_request_ids: list[int | str] = []
         self.thinking_effort = thinking_effort
+        self.restart_webs: list[WebSession] | None = None
 
     def config_options(self) -> list[dict[str, Any]]:
         return [{
@@ -113,13 +123,10 @@ class AcpSession:
 
     def validate(self, request: Any) -> None:
         pgc.validate_web_session_request(request, self.routing_id)
-        calls, _, _, _ = pgc.request_calls(request)
-        if any(isinstance(call, dict) and call.get('tool') == 'restart' for call in calls):
-            raise ValueError('restart is unavailable in ACP mode')
 
     def bootstrap(self, task: str) -> str:
         # Retain the exact routing sentence recognized by the DOM recovery logic.
-        # ACP owns restart and cancellation, so don't advertise PGC's restart tool.
+        # Keep ACP's lifecycle instructions with the ordinary browser tools.
         return (
             f'You are working on the `{Path(self.cwd).name}` codebase.\n'
             f'Working directory: {self.cwd}\n\n'
@@ -129,6 +136,8 @@ class AcpSession:
             + '- attach_image {path} - attach a local image to a tool result.\n'
             + '- camera {camera} - request an authorized board or monitor JPEG.\n'
             + '- subagent {name,prompt} - create a ChatGPT subagent.\n'
+            + '- restart {} - reload PGC in place after its tool result is acknowledged; '
+            + 'the ACP connection and active task continue. Use as a standalone call.\n'
             + '\nWeb session routing:\n'
             + f'Every executable Poor Girl\'s Codex request MUST include the exact top-level field "session": "{self.routing_id}". '
             + f'This watcher accepts this session and descendants beginning with "{self.routing_id}::". '
@@ -138,49 +147,143 @@ class AcpSession:
 
     @staticmethod
     def _tool_code_candidate(text: str) -> bool:
-        """Do not forward a partially rendered tool request as ordinary prose."""
-        return text.lstrip().lower().startswith(('json', '```', '~~~', '{', '['))
+        """An unfinished tool request must not become an ACP prose chunk.
 
-    def stream_blocks(self, message_id: str, blocks: list[dict[str, str]], *, final: bool = False) -> None:
-        """Append only completed semantic HTML blocks to ACP as Markdown.
+        Code-first messages may start with a bare JSON object, a fence, or a
+        language label before the renderer has constructed its final <pre>.
+        Ordinary prose followed by a code block is handled block-by-block.
+        """
+        return text.lstrip().lower().startswith(('json\n', '```', '~~~', '{', '['))
 
-        The newest block is mutable, so it is withheld until a following block
-        appears, or until the watcher confirms completion. Already published
-        blocks are compared against each new DOM snapshot; they are never sent
-        twice or rewritten after publication.
+    @staticmethod
+    def _possible_tool_block(markdown: str, html: str) -> bool:
+        """Hold possible tool requests, including incompletely rendered fences.
+
+        The renderer may temporarily represent a fenced JSON request as ordinary
+        paragraph/div text. Do not rely on a <pre> existing before buffering it.
+        Blocks following an uncertain candidate cannot overtake the candidate.
+        """
+        import re
+        value = markdown.strip()
+        if not value:
+            return False
+        if value.startswith(('{', '[')) or value.lower() in ('json', '```json', '~~~json'):
+            return True
+        if value.lower().startswith('json\n'):
+            return True
+        # A closing fence is not a new candidate. Scan delimiters in order,
+        # tracking the active opening fence, including its character and length.
+        opening: str | None = None
+        for fence in re.finditer(r'(?m)^[ \t]*(`{3,}|~{3,})([^\n]*)(?:\n|$)', value):
+            delimiter = fence.group(1)
+            language = fence.group(2).strip().lower()
+            if opening is not None:
+                if (delimiter[0] == opening[0] and len(delimiter) >= len(opening)
+                        and not language):
+                    opening = None
+                continue
+            opening = delimiter
+            remainder = value[fence.end():].lstrip()
+            if language and ('json'.startswith(language) or language.startswith('json')):
+                return True
+            if not language and (not remainder or remainder.startswith(('{', '['))):
+                return True
+        if re.search(r'<(?:pre|code)\b', html, re.I):
+            if re.search(r'language-json\b|data-language=[\'\"]json[\'\"]', html, re.I):
+                return True
+        return False
+
+    @staticmethod
+    def _definitely_not_tool_block(markdown: str) -> bool:
+        """Only a closed, tool-key-free JSON example is safe before termination."""
+        import re
+        value = markdown.strip()
+        match = re.search(r'(?:`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n(?:`{3,}|~{3,})\s*$', value)
+        if match:
+            value = match.group(1).strip()
+        if value.lower().startswith('json\n'):
+            value = value.split('\n', 1)[1].strip()
+        if not value.startswith(('{', '[')):
+            return False
+        try:
+            parsed = json.loads(value)
+        except (ValueError, TypeError):
+            return False
+        if isinstance(parsed, dict):
+            return not any(key in parsed for key in ('session', 'tool', 'calls'))
+        if isinstance(parsed, list):
+            return not any(isinstance(item, dict) and
+                           any(key in item for key in ('session', 'tool', 'calls')) for item in parsed)
+        return True
+
+    def _emit_markdown(self, markdown: str) -> None:
+        turn = self.turn
+        if turn is None or not markdown:
+            return
+        delta = ('\n\n' if turn.streamed_markdown else '') + markdown
+        self.server.update(self.session_id, {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': delta},
+        })
+        turn.streamed_markdown += delta
+
+    def _close_stream_message(self) -> None:
+        """Flush its last *safe* block, then allow another assistant message.
+
+        Closing a message is not proof it was terminal. In particular, JSON
+        candidates remain withheld across a tool call / user-result transition.
+        """
+        turn = self.turn
+        if turn is None or turn.streamed_message_id is None:
+            return
+        message_id = turn.streamed_message_id
+        self.stream_blocks(message_id, turn.streamed_snapshot_blocks, final=True)
+        turn.finished_stream_message_ids.add(message_id)
+        turn.streamed_message_id = None
+        turn.streamed_blocks = []
+        turn.streamed_snapshot_blocks = []
+        turn.streamed_observed_text = ''
+        turn.stream_disabled = False
+
+    def stream_blocks(self, message_id: str, blocks: list[dict[str, str]], *,
+                      final: bool = False, verified_not_tool: bool = False) -> None:
+        """Stream stable blocks, retaining a separate cursor for each message.
+
+        A candidate tool-call block stalls this message until classified; a
+        subsequent tool-result user turn can resume streaming a new message.
+        Only verified terminal prose may unconditionally release held JSON.
         """
         from acp_markdown import html_to_markdown
         turn = self.turn
-        if turn is None or turn.cancelled:
+        if turn is None or turn.cancelled or message_id in turn.finished_stream_message_ids:
             return
         if turn.streamed_message_id not in (None, message_id):
-            turn.stream_disabled = True
+            self._close_stream_message()
+        if not isinstance(blocks, list) or any(
+            not isinstance(block, dict) or not isinstance(block.get('html'), str)
+            for block in blocks
+        ):
             return
-        converted: list[str] = []
-        for block in blocks:
-            if not isinstance(block, dict) or not isinstance(block.get('html'), str):
-                return
-            converted.append((html_to_markdown(block['html']) or str(block.get('text') or '')).strip())
+        if turn.streamed_message_id is None:
+            turn.streamed_message_id = message_id
+        converted = [(html_to_markdown(block['html']) or str(block.get('text') or '')).strip()
+                     for block in blocks]
+        turn.streamed_snapshot_blocks = [dict(block) for block in blocks]
         changed_prefix = converted[:len(turn.streamed_blocks)] != turn.streamed_blocks
         if changed_prefix and not turn.stream_disabled:
             turn.stream_disabled = True
             print('  [acp] previously streamed DOM block changed after publication', file=sys.stderr)
         if turn.stream_disabled and not final:
             return
-        # At terminal completion, publish only *new* blocks even if an older
-        # published block was rewritten. ACP can't retract the older block, but
-        # we shouldn't also truncate the remainder of the verified response.
         end = len(converted) if final else max(0, len(converted) - 1)
-        for markdown in converted[len(turn.streamed_blocks):end]:
-            if markdown:
-                delta = ('\n\n' if turn.streamed_markdown else '') + markdown
-                self.server.update(self.session_id, {
-                    'sessionUpdate': 'agent_message_chunk',
-                    'content': {'type': 'text', 'text': delta},
-                })
-                turn.streamed_markdown += delta
+        for index in range(len(turn.streamed_blocks), end):
+            markdown = converted[index]
+            if (not verified_not_tool and
+                self._possible_tool_block(markdown, blocks[index]['html']) and
+                not self._definitely_not_tool_block(markdown)):
+                break
+            self._emit_markdown(markdown)
             turn.streamed_blocks.append(markdown)
-            turn.streamed_message_id = message_id
 
     def observe_stream(self, interface: ChatGPTWeb) -> None:
         turn, web = self.turn, self.web
@@ -191,55 +294,81 @@ class AcpSession:
         if (turn.user_id is None or latest is None or latest[0] != turn.user_id
             or web.pending_responses or web.retire_requested):
             return
+        if turn.streamed_user_id not in (None, turn.user_id):
+            self._close_stream_message()
+        turn.streamed_user_id = turn.user_id
         try:
-            changes = interface.observed_assistant_changes(web)
+            changes = interface.observed_assistant_changes(web, user_id=turn.user_id)
         except Exception as exc:
             print(f'  [acp] DOM stream unavailable: {exc}', file=sys.stderr)
             return
         for change in changes:
-            if (not isinstance(change.get('id'), str) or
-                self._tool_code_candidate(str(change.get('text', '')))):
+            if not isinstance(change, dict) or not isinstance(change.get('id'), str):
+                continue
+            # The DOM observer may have queued an older turn just as a tool
+            # result was submitted. Never attach that snapshot to this stage.
+            if change.get('userId') not in (None, turn.user_id):
+                continue
+            if self._tool_code_candidate(str(change.get('text', ''))) and not change.get('blocks'):
                 continue
             self.stream_blocks(change['id'], change.get('blocks') or [])
+            if turn.streamed_message_id == change['id']:
+                turn.streamed_observed_text = str(change.get('text', ''))
 
     def finish_dom_response(self, interface: ChatGPTWeb, web: WebSession,
                             text: str, message_id: str | None) -> None:
-        """Finalize from the identity-checked DOM; use API only for diagnostics."""
+        """Finalize verified terminal prose, even after intermediate messages."""
         turn = self.turn
         if turn is None or turn.cancelled:
             return
         final_html = ''
+        completed_from_blocks = False
         if message_id:
             try:
                 record = interface.final_assistant_blocks(web, message_id)
                 if isinstance(record, dict):
                     final_html = record.get('html', '') if isinstance(record.get('html'), str) else ''
                     blocks = record.get('blocks')
-                    if isinstance(blocks, list):
-                        self.stream_blocks(message_id, blocks, final=True)
+                    if isinstance(blocks, list) and blocks:
+                        self.stream_blocks(message_id, blocks, final=True, verified_not_tool=True)
+                        completed_from_blocks = True
             except Exception as exc:
                 print(f'  [acp] final DOM block extraction failed: {exc}', file=sys.stderr)
-        if not turn.streamed_markdown:
-            # A missing/unsupported DOM structure must not suppress the answer.
-            # This fallback uses only the verified terminal DOM text, never API.
+        if not completed_from_blocks:
             from acp_markdown import html_to_markdown
-            fallback = html_to_markdown(final_html) if final_html else ''
-            self.server.update(self.session_id, {
-                'sessionUpdate': 'agent_message_chunk',
-                'content': {'type': 'text', 'text': fallback or text},
-            })
-            turn.streamed_markdown = fallback or text
-        # One authenticated backend lookup after the visible answer is flushed.
-        # Failure is nonfatal and never replaces/replays DOM-derived Markdown.
+            fallback = (html_to_markdown(final_html) if final_html else '') or text
+            if message_id is None or turn.streamed_message_id != message_id:
+                self._close_stream_message()
+                self._emit_markdown(fallback)
+            else:
+                # Preserve already emitted blocks; append only the missing tail
+                # when a full final Markdown reconstruction has the same prefix.
+                prefix = '\n\n'.join(turn.streamed_blocks)
+                if prefix and fallback.startswith(prefix):
+                    suffix = fallback[len(prefix):]
+                    if suffix:
+                        self.server.update(self.session_id, {
+                            'sessionUpdate': 'agent_message_chunk',
+                            'content': {'type': 'text', 'text': suffix},
+                        })
+                        turn.streamed_markdown += suffix
+                elif not prefix:
+                    self._emit_markdown(fallback)
+                elif fallback != prefix:
+                    self._emit_markdown(fallback)
+        # Diagnostic comparison concerns the terminal message only, not the
+        # legitimate preceding prose and tool cycles of the same ACP turn.
         if message_id and final_html and isinstance(interface, ChatGPTWeb):
             try:
+                from acp_markdown import html_to_markdown
                 from acp_markdown_diagnostics import difference_percent, save_markdown_regression
                 payload = interface.fetch_conversation_payload(web.conversation_id)
                 original_md = raw_assistant_markdown(payload, message_id)
                 if original_md is not None:
-                    discrepancy = difference_percent(original_md, turn.streamed_markdown)
+                    final_markdown = html_to_markdown(final_html)
+                    discrepancy = difference_percent(original_md, final_markdown)
                     if discrepancy:
-                        test_file = save_markdown_regression(original_md, turn.streamed_markdown, final_html)
+                        test_file = save_markdown_regression(original_md, final_markdown, final_html)
                         self.server.update(self.session_id, {
                             'sessionUpdate': 'agent_message_chunk',
                             'content': {'type': 'text', 'text': (
@@ -294,10 +423,7 @@ class AcpSession:
             })
         return result
 
-    def start(self, interface: ChatGPTWeb) -> None:
-        assert self.turn is not None
-        self.sync_thinking_effort()
-        browser_prompt = strip_pull_request_linking(self.turn.prompt)
+    def ensure_watcher(self, interface: ChatGPTWeb) -> None:
         if self.watcher is None:
             self.watcher = WebSessionWatcher(
                 interface, validate_request=self.validate, execute_request=self.tool_request,
@@ -308,6 +434,52 @@ class AcpSession:
                 on_root_terminal=lambda web, text: self.complete_from_watcher(interface, web, text),
                 managed_only=True,
             )
+
+    def restart_snapshot(self) -> dict[str, Any]:
+        """Copy runtime state without Playwright handles or progress renderers."""
+        webs = []
+        if self.watcher is not None:
+            for web in self.watcher.sessions.values():
+                webs.append(replace(
+                    web, page=None, cdp_session=None,
+                    pending_responses=[replace(r, progress=None) for r in web.pending_responses],
+                    last_submitted_responses=[replace(r, progress=None) for r in web.last_submitted_responses],
+                ))
+        return {
+            'session_id': self.session_id, 'cwd': self.cwd, 'routing_id': self.routing_id,
+            'conversation_id': self.conversation_id, 'thinking_effort': self.thinking_effort,
+            'turn': vars(self.turn).copy() if self.turn is not None else None,
+            'tool_counter': self.tool_counter, 'closing': self.closing,
+            'close_request_ids': self.close_request_ids.copy(), 'webs': webs,
+        }
+
+    def restore_browser(self, interface: ChatGPTWeb) -> None:
+        """Rebind the live tabs; never resubmit a prompt or reclassify old tools."""
+        assert self.restart_webs is not None
+        self.ensure_watcher(interface)
+        pages = {
+            ChatGPTWeb.conversation_id_for_url(str(page.url)): page
+            for page in interface.pages()
+        }
+        for web in self.restart_webs:
+            page = pages.get(web.conversation_id)
+            if page is None:
+                reopened = interface.open_conversation(web.conversation_id)
+                page = reopened.page
+            web.page = page
+            interface.instrument_conversations_responses(page)
+            self.watcher.sessions[web.conversation_id] = web
+            if web.routing_session_id is not None:
+                self.watcher.bind_routing_session(web, web.routing_session_id)
+            if web.conversation_id == self.conversation_id:
+                self.web = web
+        self.restart_webs = None
+
+    def start(self, interface: ChatGPTWeb) -> None:
+        assert self.turn is not None
+        self.sync_thinking_effort()
+        browser_prompt = strip_pull_request_linking(self.turn.prompt)
+        self.ensure_watcher(interface)
         if self.web is None and self.conversation_id is not None:
             # Reattach to the original conversation after the ACP subprocess
             # exits. Never replace a known conversation with an empty one.
@@ -378,12 +550,19 @@ class AcpSession:
         turn = self.turn
         if turn is None or turn.cancelled or not text.strip():
             return
-        if not turn.streamed_markdown:
-            self.server.update(self.session_id, {
-                'sessionUpdate': 'agent_message_chunk',
-                'content': {'type': 'text', 'text': text},
-            })
-            turn.streamed_markdown = text
+        # The watcher has validated the terminal text, but may not have been
+        # able to identify the DOM message. Release withheld blocks only when
+        # they are from that *same* observed text. Otherwise preserve earlier
+        # prose and append the actual terminal answer.
+        if (turn.streamed_message_id is not None and
+            turn.streamed_observed_text.strip() == text.strip()):
+            self.stream_blocks(turn.streamed_message_id, turn.streamed_snapshot_blocks,
+                               final=True, verified_not_tool=True)
+            if not turn.streamed_blocks:
+                self._emit_markdown(text)
+        else:
+            self._close_stream_message()
+            self._emit_markdown(text)
         self.server.respond(turn.request_id, {'stopReason': 'end_turn'})
         self.turn = None
 
@@ -529,7 +708,72 @@ class AcpServer:
         self.jobs: queue.Queue[tuple[str, str]] = queue.Queue()
         self.initialized = False
         self.stopping = threading.Event()
+        self.restarting = threading.Event()
         self.worker: threading.Thread | None = None
+        self.input_buffer = bytearray()
+
+    def restart_ready(self) -> bool:
+        """The single browser worker is between tools, with all deliveries drained."""
+        watchers = [s.watcher for s in list(self.sessions.values()) if s.watcher is not None]
+        requested = [w for w in watchers if w.restart_session is not None]
+        return bool(requested) and all(w.restart_ready() for w in requested) and not any(
+            web.pending_responses for watcher in watchers for web in watcher.sessions.values()
+        )
+
+    def restart_snapshot(self) -> dict[str, Any]:
+        # Called only after the browser worker has stopped and the reader paused.
+        jobs = []
+        while not self.jobs.empty():
+            jobs.append(self.jobs.get_nowait())
+        return {
+            'initialized': self.initialized, 'input_buffer': bytes(self.input_buffer),
+            'sessions': [session.restart_snapshot() for session in self.sessions.values()],
+            'jobs': jobs,
+        }
+
+    def restore_snapshot(self, state: dict[str, Any]) -> None:
+        self.initialized = state['initialized']
+        self.input_buffer = bytearray(state['input_buffer'])
+        self.sessions.clear()
+        self.jobs = queue.Queue()
+        for item in state['sessions']:
+            session = AcpSession(
+                self, item['session_id'], item['cwd'], routing_id=item['routing_id'],
+                conversation_id=item['conversation_id'], thinking_effort=item['thinking_effort'],
+            )
+            session.turn = Turn(**item['turn']) if item['turn'] is not None else None
+            session.tool_counter = item['tool_counter']
+            session.closing = item['closing']
+            session.close_request_ids = item['close_request_ids']
+            session.restart_webs = item['webs']
+            self.sessions[session.session_id] = session
+        for job in state['jobs']:
+            self.jobs.put(job)
+
+    def exec_restart(self) -> None:
+        state = self.restart_snapshot()
+        # An anonymous, owner-only temporary file travels across exec via its fd.
+        # It contains our own pickle, never client-supplied serialized objects.
+        try:
+            with tempfile.TemporaryFile(mode='w+b') as handoff:
+                pickle.dump(state, handoff)
+                handoff.flush()
+                handoff.seek(0)
+                os.set_inheritable(handoff.fileno(), True)
+                environment = {**os.environ, 'PGC_ACP_RESTART_FD': str(handoff.fileno())}
+                self.writer.flush()
+                sys.stderr.flush()
+                os.execve(sys.executable, [
+                    sys.executable, str(Path(pgc.__file__).resolve()),
+                    'acp', '--cdp-url', self.cdp_url,
+                ], environment)
+        except Exception:
+            # Reattach with the still-loaded code if the handoff or exec failed.
+            self.restore_snapshot(state)
+            self.restarting.clear()
+            self.worker = None
+            self.ensure_worker()
+            raise
 
     def send(self, message: dict[str, Any]) -> None:
         with self.write_lock:
@@ -775,7 +1019,25 @@ class AcpServer:
     def worker_loop(self) -> None:
         interface: ChatGPTWeb | None = None
         try:
+            if any(s.restart_webs is not None for s in list(self.sessions.values())):
+                interface = self.interface_factory(self.cdp_url)
+                try:
+                    interface.connect()
+                    for session in list(self.sessions.values()):
+                        if session.restart_webs is not None:
+                            session.restore_browser(interface)
+                except Exception as exc:
+                    # Fail outstanding requests explicitly instead of replaying
+                    # side-effectful tools or submitting the user prompt twice.
+                    for session in list(self.sessions.values()):
+                        if session.turn is not None:
+                            self.error(session.turn.request_id, -32000, f'ACP restart reconnect: {exc}')
+                            session.turn = None
+                    print(f'  [acp] restart reconnect failed: {exc}', file=sys.stderr)
             while not self.stopping.is_set():
+                if self.restart_ready():
+                    self.restarting.set()
+                    break
                 try:
                     action, session_id = self.jobs.get(timeout=0.15)
                 except queue.Empty:
@@ -824,11 +1086,12 @@ class AcpServer:
         finally:
             if interface is not None:
                 try:
-                    for session in list(self.sessions.values()):
-                        try:
-                            session.close_owned_tabs()
-                        except Exception as exc:
-                            print(f'  [acp:{session.session_id}] shutdown cleanup error: {exc}', file=sys.stderr)
+                    if not self.restarting.is_set():
+                        for session in list(self.sessions.values()):
+                            try:
+                                session.close_owned_tabs()
+                            except Exception as exc:
+                                print(f'  [acp:{session.session_id}] shutdown cleanup error: {exc}', file=sys.stderr)
                 finally:
                     interface.close()
 
@@ -842,13 +1105,41 @@ class AcpServer:
             os.chdir(original)
 
     def serve(self, reader: TextIO) -> None:
+        """Read without TextIO read-ahead so exec cannot lose queued ACP input."""
+        input_fd = reader.fileno()
+        search_from = 0
         try:
-            for line in reader:
+            while not self.stopping.is_set():
+                if self.restarting.is_set():
+                    self.worker.join()
+                    try:
+                        self.exec_restart()
+                    except Exception as exc:
+                        print(f'  [acp] restart failed; continuing with loaded code: {exc}', file=sys.stderr)
+                    search_from = 0
+                    continue
+                newline = self.input_buffer.find(b'\n', search_from)
+                if newline >= 0:
+                    line = self.input_buffer[:newline]
+                    del self.input_buffer[:newline + 1]
+                    search_from = 0
+                else:
+                    search_from = len(self.input_buffer)
+                    ready, _, _ = select.select([input_fd], [], [], 0.15)
+                    if not ready:
+                        continue
+                    chunk = os.read(input_fd, 65536)
+                    if chunk:
+                        self.input_buffer.extend(chunk)
+                        continue
+                    if not self.input_buffer:
+                        break
+                    line, self.input_buffer = self.input_buffer, bytearray()
                 if not line.strip():
                     continue
                 try:
                     message = json.loads(line)
-                except json.JSONDecodeError:
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     self.error(None, -32700, 'Parse error')
                     continue
                 self.handle(message)
@@ -871,7 +1162,13 @@ def serve_stdio(*, cdp_url: str = DEFAULT_CDP_URL) -> None:
 
     signal.signal(signal.SIGTERM, stop_on_sigterm)
     try:
-        AcpServer(writer=wire, cdp_url=cdp_url).serve(sys.stdin)
+        server = AcpServer(writer=wire, cdp_url=cdp_url)
+        restart_fd = os.environ.pop('PGC_ACP_RESTART_FD', None)
+        if restart_fd is not None:
+            with os.fdopen(int(restart_fd), 'rb') as handoff:
+                server.restore_snapshot(pickle.load(handoff))
+            server.ensure_worker()
+        server.serve(sys.stdin)
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
 

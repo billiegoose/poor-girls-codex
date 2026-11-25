@@ -43,6 +43,7 @@ DEFAULT_POLL_SECONDS = 1.0
 # thread and avoids inspecting the entire transcript on every watcher tick.
 ACP_STREAM_OBSERVER_SCRIPT = r"""(options) => {
     const finalId = options?.finalId ?? null;
+    const expectedUserId = options?.userId ?? null;
     const KEY = '__poorGirlsCodexAcpStreamV2';
     const selector = '[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"]';
     const userSelector = '[data-message-author-role="user"], [data-chatgpt-search-unit-key$=":user"]';
@@ -94,17 +95,20 @@ ACP_STREAM_OBSERVER_SCRIPT = r"""(options) => {
     const afterLastUser = () => {
         const users = document.querySelectorAll(userSelector);
         const latest = users.length ? users[users.length - 1] : null;
-        return [...document.querySelectorAll(selector)].filter(node =>
-            latest && !!(latest.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING));
+        return {userId:latest ? messageId(latest) : null,
+            nodes:[...document.querySelectorAll(selector)].filter(node =>
+                latest && !!(latest.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING))};
     };
     let state = window[KEY];
     if (!state) {
         state = {pending: new Map(), last: new Map(), observer: null};
         const capture = () => {
-            for (const node of afterLastUser()) {
+            const {userId, nodes} = afterLastUser();
+            for (const node of nodes) {
                 const record = read(node);
                 if (!record) continue;
-                const signature = record.html;
+                record.userId = userId;
+                const signature = userId + '\0' + record.html;
                 if (state.last.get(record.id) === signature) continue;
                 state.last.set(record.id, signature);
                 state.pending.set(record.id, record);
@@ -124,7 +128,8 @@ ACP_STREAM_OBSERVER_SCRIPT = r"""(options) => {
         window[KEY] = state;
         capture();
     }
-    const changes = [...state.pending.values()];
+    const changes = [...state.pending.values()].filter(record =>
+        expectedUserId === null || record.userId === expectedUserId);
     state.pending.clear();
     return changes;
 }"""
@@ -693,9 +698,9 @@ class ChatGPTWeb:
             return '\n\n'.join(part for part in rendered if part.strip()) or None
         return None
 
-    def observed_assistant_changes(self, session: WebSession) -> list[dict[str, Any]]:
-        """Drain changed block snapshots from the current response DOM."""
-        result = session.page.evaluate(ACP_STREAM_OBSERVER_SCRIPT)
+    def observed_assistant_changes(self, session: WebSession, *, user_id: str | None = None) -> list[dict[str, Any]]:
+        """Drain only snapshots belonging to the current ChatGPT user turn."""
+        result = session.page.evaluate(ACP_STREAM_OBSERVER_SCRIPT, {'userId': user_id})
         return [item for item in result if isinstance(item, dict)] if isinstance(result, list) else []
 
     def final_assistant_blocks(self, session: WebSession, message_id: str) -> dict[str, Any] | None:

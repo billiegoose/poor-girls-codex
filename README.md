@@ -230,7 +230,7 @@ PGC has three currently supported execution configurations. **T3 Code / ACP is a
 | Accept an image in an **incoming user prompt** | — | — | ✅ |
 | Accept audio or resource blocks in an incoming ACP prompt | — | — | ❌ |
 | Reload stalled ChatGPT pages and retry result delivery | ✅ | ✅ | ✅ |
-| Restart running PGC from a `restart {}` tool call | ✅ | ✅ | ❌ |
+| Restart running PGC from a `restart {}` tool call | ✅ | ✅ | ✅ |
 | Resume a session after an ACP provider process restart | — | — | ⚠️ |
 | ACP `session/load` / transcript replay to the client | — | — | ❌ |
 | ACP checkpoint rollback | — | — | ❌ |
@@ -247,7 +247,7 @@ PGC has three currently supported execution configurations. **T3 Code / ACP is a
 
 - **Image attachments from T3 are supported.** The ACP adapter advertises image prompt support and accepts base64 `image` blocks alongside `text` blocks, including image-only messages. Images are uploaded to ChatGPT with the initial or follow-up user message, including after session resumption. PNG, JPEG, GIF, and WebP are supported, up to 20 MiB per image and 40 MiB per prompt. Audio and resource blocks remain unsupported. The separate `attach_image {path}` tool continues to upload local images with tool results.
 - **Session resumption is not full history restoration.** Newer ACP sessions persist their identifiers and reopen their original ChatGPT conversation after the provider process restarts. T3 retains its own thread transcript; PGC does not implement `session/load`, transcript replay, or checkpoint rollback. Sessions created before persistence was implemented cannot be recovered automatically, and unresolved tool calls block unsafe resumption.
-- **Restart and cancellation differ from standalone PGC.** The `restart {}` tool is intentionally unavailable in ACP mode. ACP cancellation is best effort and cannot undo or interrupt a shell command already executing.
+- **Restart preserves the ACP connection.** The root agent can use the standalone `restart {}` tool to reload PGC's code. PGC waits for the browser acknowledgement and drains pending deliveries across ACP sessions, then replaces its process with the same PID and stdio connection. The active task, session identities, subagents, and tool execution history survive the handoff. ACP cancellation remains best effort and cannot undo or interrupt a shell command already executing.
 - **T3 presentation is still incomplete.** Tool activity is reported through ACP updates, but assistant prose is delivered only when the response completes. Markdown reconstruction is best effort. T3-provided MCP servers and permission controls are not forwarded into the browser harness; local tools run with PGC's process permissions.
 
 For protocol-level details and troubleshooting, see [docs/acp.md](docs/acp.md). For the underlying image transport and watcher behavior, see the [image attachments](#image-attachments) and [ChatGPT web interface](#chatgpt-web-interface) sections below. When reporting a new incompatibility, distinguish **T3 → ACP prompt input**, **ChatGPT → PGC tool calls**, **PGC → ChatGPT tool results**, and **PGC → T3 ACP updates**; a feature can work in one direction while failing in another.
@@ -327,6 +327,8 @@ poor_girls_codex --interface terminal-browser --new
 This skips both discovery of an already-open root conversation and the saved-conversation picker, and instructs the watcher to create a new root tab even if an older session is open. It does not clear conversation history or rotate the working directory's routing id. For a different codebase, launch the PGC executable with that project's directory as the working directory (for example, from `../fpgatool`). PGC's `run` tool waits for its child process to exit, so launching another long-running watcher through `run` requires detaching the child and redirecting its standard streams.
 
 The root conversation can request the standalone `restart {}` orchestration tool to reload PGC's Python code without launching a second watcher. PGC first delivers the restart tool result, waits until that acknowledgement is visible in ChatGPT, disconnects its browser interface, and uses Python's `os.execv` to replace itself **without changing its PID**. The replacement resumes the exact root conversation and does not replay `--new`. Subagents cannot request a restart. The first restart after installing this feature must still be done manually, since the already-running process has not loaded the new implementation.
+
+In ACP mode, `restart {}` also preserves the client connection and outstanding prompt requests. PGC hands runtime state to its replacement through a private, anonymous file descriptor, keeps browser tabs open during replacement, and reconnects to the same root and subagent conversations without resubmitting prompts or replaying executed tools. See [the ACP guide](docs/acp.md) for details.
 
 Each working directory gets a persistent opaque routing id in `.pgc/session`. Every executable web tool request must repeat that id in a top-level `"session"` field. This lets multiple PGC processes watch the same browser while only executing requests for their own project. PGC automatically adds `.pgc/session` to that Git checkout's local `info/exclude`, so the routing id stays local and uncommitted.
 
