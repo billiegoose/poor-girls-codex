@@ -622,6 +622,7 @@ class ChatGPTWebTests(unittest.TestCase):
         interface = web.ChatGPTWeb()
         page = mock.Mock()
         page.url = 'https' + '://chatgpt.com/c/child'
+        page.evaluate.return_value = 'signed_in'
         present = mock.Mock()
         present.count.return_value = 1
         present.last.wait_for.return_value = None
@@ -649,12 +650,14 @@ class ChatGPTWebTests(unittest.TestCase):
         )
         page.locator.assert_any_call(web.ASSISTANT_START_SELECTOR)
         page.wait_for_url.assert_not_called()
+        page.bring_to_front.assert_not_called()
         self.assertEqual(child.conversation_id, 'child')
 
     def test_new_root_and_subagent_apply_effort_to_first_submission(self) -> None:
         interface = web.ChatGPTWeb()
         context = mock.Mock()
         page = context.new_page.return_value
+        page.evaluate.return_value = 'signed_in'
         page.locator.return_value.count.return_value = 1
         interface._browser = mock.Mock(contexts=[context])
         interface.submit = mock.Mock()
@@ -672,6 +675,74 @@ class ChatGPTWebTests(unittest.TestCase):
         self.assertEqual(interface.submit.call_args.args[0].thinking_effort, 'high')
         self.assertEqual(interface.submit.call_args.kwargs, {})
         self.assertEqual(child.thinking_effort, 'high')
+
+    def test_root_waits_past_composer_deadline_to_submit_after_login(self) -> None:
+        interface = web.ChatGPTWeb()
+        context = mock.Mock()
+        page = context.new_page.return_value
+        page.locator.return_value.count.return_value = 1
+        interface._browser = mock.Mock(contexts=[context])
+        interface.submit = mock.Mock()
+        interface.wait_for_started_conversation = mock.Mock()
+        interface.describe_page = mock.Mock(return_value=('created', 'Created'))
+        notice = mock.Mock()
+        elapsed = 0.0
+
+        def auth_state(script):
+            self.assertEqual(script, web.CHATGPT_AUTH_STATE_SCRIPT)
+            interface.submit.assert_not_called()
+            if elapsed == 0:
+                return 'signed_out'
+            if elapsed < 30:
+                return 'signing_in' if elapsed < 20 else None
+            return 'signed_in'
+
+        def advance(milliseconds):
+            nonlocal elapsed
+            elapsed += milliseconds / 1_000
+
+        page.evaluate.side_effect = auth_state
+        page.wait_for_timeout.side_effect = advance
+        with mock.patch.object(web.time, 'monotonic', side_effect=lambda: elapsed):
+            root = interface.create_root_conversation('BOOTSTRAP', on_login_required=notice)
+
+        self.assertEqual(root.conversation_id, 'created')
+        self.assertEqual(elapsed, 30)
+        self.assertEqual(page.goto.call_args_list, [
+            mock.call(web.CHATGPT_URL, wait_until='commit'),
+            mock.call(web.CHATGPT_LOGIN_URL, wait_until='commit'),
+            mock.call(web.CHATGPT_URL, wait_until='commit'),
+        ])
+        page.bring_to_front.assert_called_once_with()
+        notice.assert_called_once_with(web.CHATGPT_LOGIN_NOTICE)
+        interface.submit.assert_called_once_with(mock.ANY, 'BOOTSTRAP')
+
+    def test_reopening_can_be_cancelled_during_login(self) -> None:
+        interface = web.ChatGPTWeb()
+        context = mock.Mock()
+        page = context.new_page.return_value
+        interface._browser = mock.Mock(contexts=[context])
+        page.evaluate.return_value = 'signing_in'
+        notice = mock.Mock()
+
+        with self.assertRaisesRegex(RuntimeError, 'startup cancelled'):
+            interface.open_conversation(
+                'saved-chat', should_abort=lambda: notice.called, on_login_required=notice,
+            )
+
+        notice.assert_called_once_with(web.CHATGPT_LOGIN_NOTICE)
+        page.goto.assert_called_once_with(web.CHATGPT_URL + 'c/saved-chat', wait_until='commit')
+        page.close.assert_called_once_with()
+
+    def test_unverifiable_session_keeps_a_bounded_wait(self) -> None:
+        evaluate = mock.Mock(return_value=None)
+        show_login = mock.Mock()
+        wait = mock.Mock()
+        with mock.patch.object(web.time, 'monotonic', side_effect=[0.0, 15.0]):
+            with self.assertRaisesRegex(RuntimeError, 'Could not verify the ChatGPT browser session'):
+                web.wait_for_chatgpt_sign_in(evaluate, show_login=show_login, wait=wait)
+        show_login.assert_not_called()
+        wait.assert_not_called()
 
     def test_conversation_start_waits_through_local_url_and_assistant_hydration(self) -> None:
         interface = web.ChatGPTWeb()
@@ -719,6 +790,7 @@ class ChatGPTWebTests(unittest.TestCase):
         interface = web.ChatGPTWeb()
         page = mock.Mock()
         page.url = 'https' + '://chatgpt.com/c/child'
+        page.evaluate.return_value = 'signed_in'
         present = mock.Mock()
         present.count.return_value = 1
         present.last.wait_for.return_value = None

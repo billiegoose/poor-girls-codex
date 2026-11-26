@@ -38,6 +38,39 @@ CHROME_CDP_STARTUP_TIMEOUT_SECONDS = 10.0
 CHROME_CDP_RETRY_SECONDS = 0.25
 DEFAULT_SETTLE_SECONDS = 0.35
 DEFAULT_POLL_SECONDS = 1.0
+CHATGPT_URL = 'https' + '://chatgpt.com/'
+CHATGPT_LOGIN_URL = CHATGPT_URL + 'auth/login'
+CHATGPT_LOGIN_NOTICE = (
+    'Sign in to ChatGPT in the browser tab opened by PGC. Your prompt will resume automatically.'
+)
+CHATGPT_PAGE_TIMEOUT_SECONDS = 15.0
+CHATGPT_AUTH_POLL_SECONDS = 1.0
+CHATGPT_AUTH_STATE_SCRIPT = r"""(async () => {
+    const {hostname, pathname} = location;
+    if (hostname === 'auth.openai.com' || hostname === 'auth0.openai.com') {
+        return 'signing_in';
+    }
+    if (hostname !== 'chatgpt.com') return null;
+    const loginPage = pathname.startsWith('/auth/');
+
+    // The signed-out homepage can already have a working guest composer.
+    // Check the session in the browser and return only its authentication state.
+    try {
+        const response = await fetch('/api/auth/session', {
+            cache: 'no-store', signal: AbortSignal.timeout(2500),
+        });
+        if (response.ok) {
+            const session = await response.json();
+            if (typeof session?.accessToken === 'string' && session.accessToken) return 'signed_in';
+            if (session && Object.keys(session).length === 0) return loginPage ? 'signing_in' : 'signed_out';
+        } else if (response.status === 401) {
+            return loginPage ? 'signing_in' : 'signed_out';
+        }
+    } catch {
+        // A failed fetch provides no information about the browser session.
+    }
+    return loginPage ? 'signing_in' : null;
+})()"""
 # The observer stores only the most recent DOM state per changed assistant message.
 # Draining it from the existing Playwright worker keeps all browser calls on one
 # thread and avoids inspecting the entire transcript on every watcher tick.
@@ -299,6 +332,41 @@ class WebSession:
     @property
     def url(self) -> str:
         return str(self.page.url)
+
+
+def wait_for_chatgpt_sign_in(
+    evaluate: Callable[[str], Any],
+    *,
+    show_login: Callable[[bool], None],
+    wait: Callable[[float], None],
+    should_abort: Callable[[], bool] | None = None,
+) -> bool:
+    """Return whether the user had to sign in before the page could be used."""
+    deadline = time.monotonic() + CHATGPT_PAGE_TIMEOUT_SECONDS
+    waiting_for_login = False
+    while True:
+        if should_abort is not None and should_abort():
+            raise RuntimeError('ChatGPT conversation startup cancelled')
+        try:
+            state = evaluate(CHATGPT_AUTH_STATE_SCRIPT)
+        except Exception as exc:
+            # Navigating through the sign-in pages can replace the execution
+            # context between the start and end of a session check.
+            if 'Execution context was destroyed' not in str(exc):
+                raise
+            state = None
+        if state == 'signed_in':
+            return waiting_for_login
+        if state in ('signed_out', 'signing_in') and not waiting_for_login:
+            waiting_for_login = True
+            show_login(state == 'signed_out')
+        if not waiting_for_login and time.monotonic() >= deadline:
+            raise RuntimeError('Could not verify the ChatGPT browser session')
+        wait(CHATGPT_AUTH_POLL_SECONDS)
+
+
+def announce_chatgpt_login(message: str) -> None:
+    print(f'  [web] {message}', file=sys.stderr, flush=True)
 
 
 class ChatGPTWeb:
@@ -1610,6 +1678,31 @@ class ChatGPTWeb:
                 int(CONVERSATION_START_POLL_SECONDS * 1000), int(remaining * 1000),
             )))
 
+    def _open_chat_page(
+        self,
+        page: Any,
+        url: str,
+        *,
+        should_abort: Callable[[], bool] | None = None,
+        on_login_required: Callable[[str], None] = announce_chatgpt_login,
+    ) -> None:
+        def show_login(navigate: bool) -> None:
+            page.bring_to_front()
+            on_login_required(CHATGPT_LOGIN_NOTICE)
+            if navigate:
+                page.goto(CHATGPT_LOGIN_URL, wait_until='commit')
+
+        # The shell can be usable long before DOMContentLoaded fires.
+        page.goto(url, wait_until='commit')
+        if wait_for_chatgpt_sign_in(
+            page.evaluate,
+            show_login=show_login,
+            wait=lambda seconds: page.wait_for_timeout(int(seconds * 1000)),
+            should_abort=should_abort,
+        ):
+            page.goto(url, wait_until='commit')
+        self.composer(page).last.wait_for(state='visible', timeout=CHATGPT_PAGE_TIMEOUT_SECONDS * 1000)
+
     def _create_conversation(
         self,
         context: Any,
@@ -1618,6 +1711,7 @@ class ChatGPTWeb:
         prompt: str,
         emulate_active: bool = False,
         should_abort: Callable[[], bool] | None = None,
+        on_login_required: Callable[[str], None] = announce_chatgpt_login,
         thinking_effort: str | None = None,
         images: tuple[ImageAttachment, ...] = (),
     ) -> WebSession:
@@ -1625,11 +1719,9 @@ class ChatGPTWeb:
         self.instrument_conversations_responses(page)
         cdp_session = self.emulate_active_page(page) if emulate_active else None
         try:
-            # ChatGPT can keep DOMContentLoaded pending long after the new-chat
-            # shell is usable. Navigation commit plus the composer visibility wait
-            # below is the actual readiness boundary we care about.
-            page.goto('https' + '://chatgpt.com/', wait_until='commit')
-            self.composer(page).last.wait_for(state='visible', timeout=15_000)
+            self._open_chat_page(
+                page, CHATGPT_URL, should_abort=should_abort, on_login_required=on_login_required,
+            )
             pending = WebSession(
                 '', label or 'new chat', page, cdp_session=cdp_session,
                 thinking_effort=thinking_effort,
@@ -1650,7 +1742,7 @@ class ChatGPTWeb:
                 cdp_session=cdp_session,
                 thinking_effort=thinking_effort,
             )
-        except Exception:
+        except (Exception, KeyboardInterrupt):
             if cdp_session is not None:
                 try:
                     cdp_session.detach()
@@ -1676,6 +1768,7 @@ class ChatGPTWeb:
 
     def create_root_conversation(
         self, prompt: str, *, should_abort: Callable[[], bool] | None = None,
+        on_login_required: Callable[[str], None] = announce_chatgpt_login,
         thinking_effort: str | None = None,
         images: tuple[ImageAttachment, ...] = (),
     ) -> WebSession:
@@ -1686,11 +1779,15 @@ class ChatGPTWeb:
             raise RuntimeError('connected Chrome browser has no usable context')
         return self._create_conversation(
             contexts[0], label=None, prompt=prompt, should_abort=should_abort,
+            on_login_required=on_login_required,
             thinking_effort=thinking_effort,
             images=images,
         )
 
-    def open_conversation(self, conversation_id: str) -> WebSession:
+    def open_conversation(
+        self, conversation_id: str, *, should_abort: Callable[[], bool] | None = None,
+        on_login_required: Callable[[str], None] = announce_chatgpt_login,
+    ) -> WebSession:
         if self._browser is None:
             raise RuntimeError('chatgpt-web is not connected')
         contexts = self._browser.contexts
@@ -1699,18 +1796,17 @@ class ChatGPTWeb:
         page = contexts[0].new_page()
         self.instrument_conversations_responses(page)
         try:
-            page.goto(
-                'https' + f'://chatgpt.com/c/{conversation_id}',
-                wait_until='commit',
+            self._open_chat_page(
+                page, CHATGPT_URL + f'c/{conversation_id}',
+                should_abort=should_abort, on_login_required=on_login_required,
             )
-            self.composer(page).last.wait_for(state='visible', timeout=15_000)
             actual_id, label = self.describe_page(page)
             if actual_id != conversation_id:
                 raise RuntimeError(
                     f'expected ChatGPT conversation {conversation_id}, opened {actual_id}'
                 )
             return WebSession(actual_id, label, page)
-        except Exception:
+        except (Exception, KeyboardInterrupt):
             page.close()
             raise
 

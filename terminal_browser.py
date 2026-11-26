@@ -11,15 +11,19 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from chatgpt_web import (
+    CHATGPT_LOGIN_NOTICE,
+    CHATGPT_LOGIN_URL,
+    CHATGPT_URL,
     MESSAGE_TOO_LONG_TEXT,
     MessageTooLongError,
     WebSession,
     WebSessionWatcher,
+    announce_chatgpt_login,
+    wait_for_chatgpt_sign_in,
 )
 
 
 DEFAULT_COMMAND = "terminal-browser"
-CHATGPT_URL = "https" + "://chatgpt.com/"
 TAB_START_TIMEOUT_SECONDS = 15.0
 TAB_START_POLL_SECONDS = 0.1
 SUBMIT_COMPOSER_TIMEOUT_SECONDS = 15.0
@@ -742,6 +746,23 @@ end run'''
             self._run(args, timeout=TAB_START_TIMEOUT_SECONDS)
         return self._wait_for_new_page(before, browser_key=browser_key)
 
+    def _new_chat_tab(self, url: str, *, browser_key: str | None) -> TerminalBrowserPage:
+        page = self._new_tab(url, browser_key=browser_key)
+
+        def show_login(navigate: bool) -> None:
+            announce_chatgpt_login(CHATGPT_LOGIN_NOTICE)
+            if navigate:
+                # terminal-browser intercepts "open" to create a new tab.
+                self.action(page, "goto", CHATGPT_LOGIN_URL)
+
+        if wait_for_chatgpt_sign_in(
+            lambda script: self.eval(page, script),
+            show_login=show_login,
+            wait=time.sleep,
+        ):
+            self.action(page, "goto", url)
+        return page
+
     def _session_for_page(
         self,
         page: TerminalBrowserPage,
@@ -775,7 +796,7 @@ end run'''
     def create_root_conversation(self, prompt: str) -> WebSession:
         pages = self.all_pages()
         browser_key = pages[0].browser_key if pages else None
-        page = self._new_tab(CHATGPT_URL, browser_key=browser_key)
+        page = self._new_chat_tab(CHATGPT_URL, browser_key=browser_key)
         session = self._session_for_page(page)
         self.submit(session, prompt)
         return self._wait_for_conversation(session)
@@ -787,7 +808,7 @@ end run'''
         label: str,
         prompt: str,
     ) -> WebSession:
-        page = self._new_tab(CHATGPT_URL, browser_key=origin.page.browser_key)
+        page = self._new_chat_tab(CHATGPT_URL, browser_key=origin.page.browser_key)
         session = self._session_for_page(page, label=label)
         self.submit(session, prompt)
         return self._wait_for_conversation(session)
@@ -795,15 +816,17 @@ end run'''
     def open_conversation(self, conversation_id: str) -> WebSession:
         pages = self.all_pages()
         browser_key = pages[0].browser_key if pages else None
-        page = self._new_tab(
-            "https" + f"://chatgpt.com/c/{conversation_id}",
+        page = self._new_chat_tab(
+            CHATGPT_URL + f"c/{conversation_id}",
             browser_key=browser_key,
         )
         deadline = time.monotonic() + TAB_START_TIMEOUT_SECONDS
-        while self.conversation_id_for_url(page.url) != conversation_id:
+        while True:
             refreshed = next((candidate for candidate in self.all_pages() if candidate == page), None)
             if refreshed is not None:
                 page = refreshed
+                if self.conversation_id_for_url(page.url) == conversation_id:
+                    break
             if time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"expected ChatGPT conversation {conversation_id}, opened {page.url}"

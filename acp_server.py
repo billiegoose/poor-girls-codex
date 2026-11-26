@@ -468,7 +468,11 @@ class AcpSession:
         for web in self.restart_webs:
             page = pages.get(web.conversation_id)
             if page is None:
-                reopened = interface.open_conversation(web.conversation_id)
+                reopened = interface.open_conversation(
+                    web.conversation_id,
+                    should_abort=self.server.stopping.is_set,
+                    on_login_required=self.notify_login_required,
+                )
                 page = reopened.page
             web.page = page
             interface.instrument_conversations_responses(page)
@@ -479,15 +483,31 @@ class AcpSession:
                 self.web = web
         self.restart_webs = None
 
+    def notify_login_required(self, message: str) -> None:
+        self.server.update(self.session_id, {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': message + '\n\n'},
+        })
+
     def start(self, interface: ChatGPTWeb) -> None:
         assert self.turn is not None
         self.sync_thinking_effort()
         browser_prompt = strip_pull_request_linking(self.turn.prompt)
         self.ensure_watcher(interface)
+
+        def should_abort() -> bool:
+            return (
+                self.server.stopping.is_set() or self.closing
+                or self.turn is None or self.turn.cancelled
+            )
+
         if self.web is None and self.conversation_id is not None:
             # Reattach to the original conversation after the ACP subprocess
             # exits. Never replace a known conversation with an empty one.
-            web = interface.open_conversation(self.conversation_id)
+            web = interface.open_conversation(
+                self.conversation_id, should_abort=should_abort,
+                on_login_required=self.notify_login_required,
+            )
             if web.conversation_id != self.conversation_id:
                 try:
                     web.page.close()
@@ -527,10 +547,8 @@ class AcpSession:
                 self.bootstrap(browser_prompt),
                 thinking_effort=self.thinking_effort,
                 images=self.turn.images,
-                should_abort=lambda: (
-                    self.server.stopping.is_set() or self.closing
-                    or self.turn is None or self.turn.cancelled
-                ),
+                should_abort=should_abort,
+                on_login_required=self.notify_login_required,
             )
             self.web = web
             self.conversation_id = web.conversation_id

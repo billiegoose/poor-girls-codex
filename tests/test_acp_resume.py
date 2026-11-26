@@ -94,7 +94,10 @@ class AcpResumeTests(unittest.TestCase):
             watcher = watcher_factory.return_value
             watcher.bind_routing_session.assert_called_once_with(reopened, original.routing_id)
             self.assertEqual(watcher.note_forward_progress.call_count, 2)
-        browser2.open_conversation.assert_called_once_with('original-chat-id')
+        browser2.open_conversation.assert_called_once_with(
+            'original-chat-id', should_abort=mock.ANY,
+            on_login_required=recovered.notify_login_required,
+        )
         browser2.create_root_conversation.assert_not_called()
         browser2.submit.assert_called_once_with(reopened, 'Continue', images=images)
         self.assertEqual(recovered.turn.previous_user_id, 'previous-user')

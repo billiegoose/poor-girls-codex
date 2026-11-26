@@ -318,8 +318,17 @@ class AcpServerTests(unittest.TestCase):
         interface.create_root_conversation.return_value = WebSession('root-chat', 'Root', mock.Mock())
         with mock.patch.object(acp, 'WebSessionWatcher'):
             session.start(interface)
-        self.assertEqual(interface.create_root_conversation.call_args.kwargs['thinking_effort'], 'high')
-        callback = interface.create_root_conversation.call_args.kwargs['should_abort']
+        options = interface.create_root_conversation.call_args.kwargs
+        self.assertEqual(options['thinking_effort'], 'high')
+        options['on_login_required']('Sign in to ChatGPT in the browser.')
+        self.assertEqual(self.messages()[-1]['params'], {
+            'sessionId': session_id,
+            'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Sign in to ChatGPT in the browser.\n\n'},
+            },
+        })
+        callback = options['should_abort']
         self.assertFalse(callback())
         session.turn.cancelled = True
         self.assertTrue(callback())

@@ -4,7 +4,7 @@ Poor Girl's Codex can act as an **Agent Client Protocol v1** agent over stdio. T
 
 ## T3 Code setup
 
-1. Ensure ChatGPT is signed in to the Chrome profile that PGC uses. The browser must be available over CDP (by default `http://127.0.0.1:9222`). As in ordinary PGC operation, the backend may launch its dedicated Chrome profile if needed.
+1. The Chrome profile that PGC uses must be available over CDP (by default `http://127.0.0.1:9222`). PGC can launch its dedicated Chrome profile if needed. If the profile is signed out when you start or resume a conversation, PGC opens the sign-in page and tells you in T3 Code. Complete sign-in in that Chrome tab and your pending prompt will continue automatically.
 2. In **T3 Code → Settings → Providers → Add provider → Show more → Local ACP command**, configure:
    - **Executable:** the **absolute path** to the `poor_girls_codex` launcher in this checkout, for example `/Users/you/code/poor-girls-codex/poor_girls_codex`
    - **Arguments:** `acp` (one argument)

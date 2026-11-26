@@ -598,6 +598,28 @@ class TerminalBrowserTests(unittest.TestCase):
         )
         wait.assert_called_once_with({("browser-1", 7)}, browser_key="browser-1")
 
+    def test_reopening_returns_to_saved_conversation_after_login(self) -> None:
+        interface = tb.TerminalBrowserChatGPT()
+        page = self.make_page(interface)
+        with (
+            mock.patch.object(interface, 'all_pages', side_effect=[[], [page]]),
+            mock.patch.object(interface, '_new_tab', return_value=page) as new_tab,
+            mock.patch.object(interface, 'eval', side_effect=['signed_out', 'signing_in', 'signed_in']),
+            mock.patch.object(interface, 'action') as action,
+            mock.patch.object(tb, 'announce_chatgpt_login') as announce,
+            mock.patch.object(tb.time, 'sleep'),
+        ):
+            session = interface.open_conversation('abc')
+
+        self.assertEqual(session.conversation_id, 'abc')
+        self.assertIs(session.page, page)
+        new_tab.assert_called_once_with(page.url, browser_key=None)
+        announce.assert_called_once_with(tb.CHATGPT_LOGIN_NOTICE)
+        self.assertEqual(action.call_args_list, [
+            mock.call(page, 'goto', tb.CHATGPT_LOGIN_URL),
+            mock.call(page, 'goto', page.url),
+        ])
+
     def test_close_page_uses_terminal_browser_tab_lifecycle(self) -> None:
         interface = tb.TerminalBrowserChatGPT()
         page = self.make_page(interface)
