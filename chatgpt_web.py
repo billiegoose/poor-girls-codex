@@ -419,7 +419,9 @@ class ChatGPTWeb:
         label = title or f'chat-{conversation_id[:8]}'
         return conversation_id, label
 
-    def fetch_conversation_payload(self, conversation_id: str) -> dict[str, Any]:
+    def fetch_conversation_payload(
+        self, conversation_id: str, *, timeout_ms: float | None = None,
+    ) -> dict[str, Any]:
         """Fetch one conversation through the authenticated browser context without opening a page."""
         if self._browser is None:
             raise RuntimeError('chatgpt-web is not connected')
@@ -428,12 +430,16 @@ class ChatGPTWeb:
             raise RuntimeError('connected Chrome browser has no usable context')
 
         request = contexts[0].request
-        session_response = request.get('https' + '://chatgpt.com/api/auth/session')
-        if not session_response.ok:
-            raise RuntimeError(
-                f'ChatGPT session fetch failed with HTTP {session_response.status}'
-            )
-        session_payload = session_response.json()
+        options = {'timeout': timeout_ms} if timeout_ms is not None else {}
+        session_response = request.get('https' + '://chatgpt.com/api/auth/session', **options)
+        try:
+            if not session_response.ok:
+                raise RuntimeError(
+                    f'ChatGPT session fetch failed with HTTP {session_response.status}'
+                )
+            session_payload = session_response.json()
+        finally:
+            session_response.dispose()
         if not isinstance(session_payload, dict):
             raise RuntimeError('ChatGPT session fetch returned a non-object payload')
         access_token = session_payload.get('accessToken')
@@ -443,12 +449,16 @@ class ChatGPTWeb:
         response = request.get(
             'https' + f'://chatgpt.com/backend-api/conversation/{conversation_id}',
             headers={'Authorization': f'Bearer {access_token}'},
+            **options,
         )
-        if not response.ok:
-            raise RuntimeError(
-                f'conversation fetch failed with HTTP {response.status}: {conversation_id}'
-            )
-        payload = response.json()
+        try:
+            if not response.ok:
+                raise RuntimeError(
+                    f'conversation fetch failed with HTTP {response.status}: {conversation_id}'
+                )
+            payload = response.json()
+        finally:
+            response.dispose()
         if not isinstance(payload, dict):
             raise RuntimeError('conversation fetch returned a non-object payload')
         return payload
@@ -747,10 +757,16 @@ class ChatGPTWeb:
 
     @staticmethod
     def json_candidates_from_text(text: str) -> list[str]:
+        # Inline backticks can be part of a JSON string containing Markdown.
+        # A closing fence must be on its own line and at least as long as the opener.
         candidates = [
-            match.group(1).replace('\u00a0', ' ').strip()
-            for match in re.finditer(r'```[^\n]*\n(.*?)```', text, flags=re.DOTALL)
-            if match.group(1).strip()
+            match['body'].replace('\u00a0', ' ').strip()
+            for match in re.finditer(
+                r'^[ \t]{0,3}(?P<fence>(?P<marker>[\x60~])(?P=marker){2,})[^\n]*\n'
+                r'(?P<body>.*?)^[ \t]{0,3}(?P=fence)(?P=marker)*[ \t]*\r?$',
+                text, flags=re.MULTILINE | re.DOTALL,
+            )
+            if match['body'].strip()
         ]
         if candidates:
             return candidates
@@ -912,6 +928,64 @@ class ChatGPTWeb:
             return True
         _, sources = self.json_candidates_for_message(message)
         return any(self.normalize_message_text(source) == expected for source in sources)
+
+    def terminal_response_from_payload(
+        self, payload: dict[str, Any], expectation: TerminalExpectation,
+        routing_id: str, validate_request: Callable[[Any], None],
+    ) -> tuple[str, str] | None:
+        """Verify the final answer and its tool-result parent on the active branch."""
+        messages = active_conversation_branch(payload)
+        if not messages:
+            return None
+        final = messages[-1]
+        if (final.get('author', {}).get('role') != 'assistant'
+                or final.get('recipient', 'all') != 'all'
+                or final.get('status') != 'finished_successfully'
+                or final.get('end_turn') is not True
+                or final.get('content', {}).get('content_type') != 'text'):
+            return None
+        message_id = final.get('id')
+        text, _ = conversation_raw_text(final)
+        if not isinstance(message_id, str) or not text.strip():
+            return None
+
+        user_indices = [i for i, message in enumerate(messages)
+                        if message.get('author', {}).get('role') == 'user']
+        if len(user_indices) < 2:
+            return None
+        previous_index, result_index = user_indices[-2:]
+        result = messages[result_index]
+        if (expectation.previous_user_message_id is None
+                or messages[previous_index].get('id') != expectation.previous_user_message_id
+                or (expectation.user_message_id is not None
+                    and result.get('id') != expectation.user_message_id)):
+            return None
+
+        request_message = next((
+            message for message in reversed(messages[previous_index + 1:result_index])
+            if message.get('author', {}).get('role') == 'assistant'
+            and message.get('recipient', 'all') == 'all'
+            and message.get('content', {}).get('content_type') == 'text'
+            and conversation_raw_text(message)[0].strip()
+        ), None)
+        if request_message is None:
+            return None
+        request_text, _ = conversation_raw_text(request_message)
+        candidate = self.valid_request_from_text(request_text, validate_request)
+        if candidate is None or candidate[1].get('session') != routing_id:
+            return None
+        request = candidate[1]
+        result_text, _ = conversation_raw_text(result)
+        if not all(self.protocol_tool_result_matches_request(source, request)
+                   for source in (expectation.submitted_text, result_text)):
+            return None
+
+        snapshot = AssistantSnapshot(message_id, tuple(self.json_candidates_from_text(text)), text)
+        if (self.valid_request_from_snapshot(snapshot, validate_request)
+                or self.invalid_json_from_snapshot(snapshot)
+                or self.invalid_request_from_snapshot(snapshot, validate_request)):
+            return None
+        return text, message_id
 
     def terminal_response_from_snapshot(
         self,
@@ -2917,13 +2991,20 @@ def raw_assistant_markdown(payload: dict[str, Any], message_id: str) -> str | No
     return text if text.strip() else None
 
 
-def active_conversation_protocol_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def active_conversation_branch(payload: dict[str, Any]) -> list[dict[str, Any]]:
     mapping = payload.get('mapping')
     current_node = payload.get('current_node')
-    if not isinstance(mapping, dict) or not isinstance(current_node, str):
-        raise RuntimeError('conversation payload is missing mapping/current_node')
+    if not isinstance(current_node, str):
+        raise RuntimeError('conversation payload is missing current_node')
+    if not isinstance(mapping, dict):
+        messages = payload.get('messages')
+        if (isinstance(messages, list) and messages
+                and all(isinstance(message, dict) for message in messages)
+                and messages[-1].get('id') == current_node):
+            return messages
+        raise RuntimeError('conversation payload is missing an active message branch')
 
-    node_ids: list[str] = []
+    messages = []
     seen: set[str] = set()
     node_id: str | None = current_node
     while node_id is not None:
@@ -2933,17 +3014,18 @@ def active_conversation_protocol_messages(payload: dict[str, Any]) -> list[dict[
         node = mapping.get(node_id)
         if not isinstance(node, dict):
             raise RuntimeError(f'conversation mapping is missing node {node_id!r}')
-        node_ids.append(node_id)
+        message = node.get('message')
+        if isinstance(message, dict):
+            messages.append(message)
         parent = node.get('parent')
         node_id = parent if isinstance(parent, str) else None
-    node_ids.reverse()
+    messages.reverse()
+    return messages
 
+
+def active_conversation_protocol_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for node_id in node_ids:
-        node = mapping[node_id]
-        message = node.get('message')
-        if not isinstance(message, dict):
-            continue
+    for message in active_conversation_branch(payload):
         author = message.get('author')
         role = author.get('role') if isinstance(author, dict) else None
         if role not in {'user', 'assistant'}:

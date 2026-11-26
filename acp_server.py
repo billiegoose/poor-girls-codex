@@ -35,6 +35,8 @@ from chatgpt_web import (
 
 _PULL_REQUEST_LINKING_OPEN = {'<pull_request_linking>', r'\<pull_request_linking>'}
 _PULL_REQUEST_LINKING_CLOSE = {'</pull_request_linking>', r'\</pull_request_linking>'}
+_TRANSCRIPT_CHECK_INTERVAL = 15.0
+_TRANSCRIPT_REQUEST_TIMEOUT_MS = 5_000
 
 
 def strip_pull_request_linking(prompt: str) -> str:
@@ -69,6 +71,7 @@ class Turn:
     cancelled: bool = False
     completion_candidate: tuple[str, str] | None = None
     completion_deadline: float = 0.0
+    next_transcript_check_at: float = 0.0
     streamed_blocks: list[str] = field(default_factory=list)
     streamed_message_id: str | None = None
     streamed_markdown: str = ''
@@ -316,14 +319,15 @@ class AcpSession:
                 turn.streamed_observed_text = str(change.get('text', ''))
 
     def finish_dom_response(self, interface: ChatGPTWeb, web: WebSession,
-                            text: str, message_id: str | None) -> None:
+                            text: str, message_id: str | None, *,
+                            from_transcript: bool = False) -> None:
         """Finalize verified terminal prose, even after intermediate messages."""
         turn = self.turn
         if turn is None or turn.cancelled:
             return
         final_html = ''
         completed_from_blocks = False
-        if message_id:
+        if message_id and not from_transcript:
             try:
                 record = interface.final_assistant_blocks(web, message_id)
                 if isinstance(record, dict):
@@ -539,6 +543,7 @@ class AcpSession:
                 raise RuntimeError('ChatGPT is still generating the previous response')
             latest = interface.latest_user_message(self.web)
             self.turn.previous_user_id = latest[0] if latest else None
+            self.web.terminal_expectation = None
             if self.turn.images:
                 interface.submit(self.web, browser_prompt, images=self.turn.images)
             else:
@@ -591,15 +596,43 @@ class AcpSession:
             expectation = web.terminal_expectation
             if (
                 expectation is not None
-                and expectation.previous_user_message_id == turn.user_id
                 and latest[0] is not None
+                and expectation.previous_user_message_id != latest[0]
                 and interface.latest_user_matches_submission(web, expectation.submitted_text)
             ):
                 # A tool-result submission creates a new ChatGPT user turn.
-                # Bind completion to that turn, not the earlier ACP prompt.
-                # Do this while generating too, so subsequent tool calls do not
-                # leave the expectation permanently attached to the old turn.
+                # A verified submission can also catch up after a missed DOM update.
                 turn.user_id = latest[0]
+                expectation.user_message_id = latest[0]
+
+    def recover_completion(self, interface: ChatGPTWeb) -> bool:
+        """Close stalled tool turns using ChatGPT's persisted completion state."""
+        turn, web = self.turn, self.web
+        if (turn is None or turn.cancelled or web is None or web.terminal_expectation is None
+                or web.pending_responses or web.retire_requested or web.stall_started_at is None):
+            return False
+        now = time.monotonic()
+        if now < max(turn.next_transcript_check_at, web.stall_started_at + _TRANSCRIPT_CHECK_INTERVAL):
+            return False
+        turn.next_transcript_check_at = now + _TRANSCRIPT_CHECK_INTERVAL
+        try:
+            payload = interface.fetch_conversation_payload(
+                web.conversation_id, timeout_ms=_TRANSCRIPT_REQUEST_TIMEOUT_MS,
+            )
+            result = interface.terminal_response_from_payload(
+                payload, web.terminal_expectation, self.routing_id, self.validate,
+            )
+        except Exception as exc:
+            print(f'  [acp:{self.session_id}] transcript completion check failed: {type(exc).__name__}',
+                  file=sys.stderr)
+            return False
+        if result is None or turn.cancelled:
+            return False
+        text, message_id = result
+        self.finish_dom_response(interface, web, text, message_id, from_transcript=True)
+        web.terminal_expectation = None
+        WebSessionWatcher.note_terminal_response(web)
+        return True
 
     def check_completion(self, interface: ChatGPTWeb) -> None:
         turn, web = self.turn, self.web
@@ -1079,6 +1112,8 @@ class AcpServer:
                         continue
                     try:
                         session.sync_thinking_effort()
+                        if session.recover_completion(interface):
+                            continue
                         self.in_workspace(session, lambda: (session.observe_stream(interface), session.watcher.step(), session.check_completion(interface)))
                     except Exception as exc:
                         print(f'  [acp:{session.session_id}] watcher error: {exc}', file=sys.stderr)

@@ -13,7 +13,10 @@ from unittest import mock
 
 import acp_server as acp
 from acp_session_store import AcpSessionStore
-from chatgpt_web import AssistantSnapshot, ImageAttachment, WebSession, WebSessionWatcher
+from chatgpt_web import (
+    AssistantSnapshot, ChatGPTWeb, ImageAttachment, TerminalExpectation, WebSession,
+    WebSessionWatcher,
+)
 
 
 class AcpServerTests(unittest.TestCase):
@@ -376,13 +379,12 @@ class AcpServerTests(unittest.TestCase):
         self.assertEqual(self.messages()[-1]['result']['stopReason'], 'end_turn')
 
     def test_acp_completion_tracks_confirmed_tool_result_user_turn(self):
-        from chatgpt_web import TerminalExpectation
-
         session_id = self.new_session()
         session = self.server.sessions[session_id]
         session.turn = acp.Turn(9, 'Question', previous_user_id='older', user_id='prompt-user')
         session.web = WebSession('chat-1', 'Project', mock.Mock())
-        session.web.terminal_expectation = TerminalExpectation('```\nRESULT\n```', 'prompt-user')
+        # The browser confirmed a later batch after ACP missed the preceding one.
+        session.web.terminal_expectation = TerminalExpectation('```\nRESULT\n```', 'missed-result-user')
         interface = mock.Mock()
         interface.latest_user_message.return_value = ('result-user', 'RESULT\n…\nShow more')
         interface.latest_user_matches_submission.return_value = True
@@ -406,8 +408,6 @@ class AcpServerTests(unittest.TestCase):
         )
 
     def test_acp_does_not_trust_unmatched_new_user_turn(self):
-        from chatgpt_web import TerminalExpectation
-
         session_id = self.new_session()
         session = self.server.sessions[session_id]
         session.turn = acp.Turn(9, 'Question', previous_user_id='older', user_id='prompt-user')
@@ -425,6 +425,64 @@ class AcpServerTests(unittest.TestCase):
         self.assertIsNone(session.turn.completion_candidate)
         self.assertFalse(any(message.get('result', {}).get('stopReason') == 'end_turn'
                              for message in self.messages()))
+
+    def test_recovers_finished_acp_turn_from_persisted_tool_result(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        session.turn = acp.Turn(9, 'Question', user_id='stale-prompt')
+        session.web = WebSession('chat-1', 'Project', mock.Mock(), stall_started_at=10.0)
+        result = acp.pgc.fenced_result([{'id': 'docs', 'tool': 'run', 'ok': True}])
+        session.web.terminal_expectation = TerminalExpectation(result, 'previous-result')
+        request = {'session': session.routing_id, 'calls': [{
+            'id': 'docs', 'tool': 'run', 'command': "cat > README.md <<'EOF'\n```sh\nmake\n```\nEOF",
+        }]}
+        answer = '# Complete\n\nThe experiment passed.'
+
+        def message(message_id, role, text, **fields):
+            return {'id': message_id, 'author': {'role': role},
+                    'content': {'content_type': 'text', 'parts': [text]}, **fields}
+
+        records = [
+            message('previous-result', 'user', 'Previous tool result'),
+            message('tool-request', 'assistant', 'Updating the docs.\n\n```json\n'
+                    + json.dumps(request, indent=2) + '\n```'),
+            message('latest-result', 'user', result),
+            message('final', 'assistant', answer, status='finished_successfully', end_turn=True),
+        ]
+        payload = {'current_node': 'final', 'messages': records}
+        browser = ChatGPTWeb()
+        with (mock.patch.object(browser, 'fetch_conversation_payload', return_value=payload) as fetch,
+              mock.patch.object(browser, 'final_assistant_blocks') as dom_blocks,
+              mock.patch.object(acp.time, 'monotonic') as clock):
+            clock.return_value = 24.0
+            self.assertFalse(session.recover_completion(browser))
+            fetch.assert_not_called()
+            clock.return_value = 25.0
+            records[-1]['end_turn'] = False
+            self.assertFalse(session.recover_completion(browser))
+            clock.return_value = 39.0
+            records[-1]['end_turn'] = True
+            self.assertFalse(session.recover_completion(browser))
+            fetch.assert_called_once_with('chat-1', timeout_ms=5_000)
+            clock.return_value = 40.0
+            records.insert(-1, message('unrelated', 'user', 'My own follow-up'))
+            self.assertFalse(session.recover_completion(browser))
+            records.pop(-2)
+            clock.return_value = 55.0
+            records[-1]['content'] = records[1]['content']
+            self.assertFalse(session.recover_completion(browser))
+            records[-1] = message('final', 'assistant', answer, status='finished_successfully', end_turn=True)
+            session.stream_blocks('final', [{'html': '<h1>Complete</h1>'}, {'html': '<p>Partial</p>'}])
+            clock.return_value = 70.0
+            self.assertTrue(session.recover_completion(browser))
+            self.assertFalse(session.recover_completion(browser))
+            dom_blocks.assert_not_called()
+
+        self.assertIsNone(session.turn)
+        self.assertEqual(''.join(message['params']['update']['content']['text']
+                                 for message in self.messages()[-3:-1]), answer)
+        self.assertEqual(self.messages()[-1], {'jsonrpc': '2.0', 'id': 9,
+                                               'result': {'stopReason': 'end_turn'}})
 
     def test_complete_never_acknowledges_empty_response(self):
         session_id = self.new_session()
