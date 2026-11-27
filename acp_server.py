@@ -386,33 +386,33 @@ class AcpSession:
 
     def tool_request(self, request: Any, **kwargs: Any) -> Any:
         calls, _, _, _ = pgc.request_calls(request)
-        ids: list[str] = []
+        tool_metadata: list[dict[str, str]] = []
         for index, call in enumerate(calls):
             self.tool_counter += 1
-            call_id = f'{self.routing_id}-{self.tool_counter}'
-            ids.append(call_id)
             name = call.get('tool', '?') if isinstance(call, dict) else '?'
             kind = {'read': 'read', 'find': 'search', 'tree': 'search',
                     'edit': 'edit', 'write': 'edit', 'run': 'execute'}.get(name, 'other')
             details = call if isinstance(call, dict) else {'tool': str(name)}
+            metadata = {
+                'toolCallId': f'{self.routing_id}-{self.tool_counter}',
+                'name': display_name(details), 'title': display_title(details, index), 'kind': kind,
+            }
+            tool_metadata.append(metadata)
             self.server.update(self.session_id, {
-                'sessionUpdate': 'tool_call', 'toolCallId': call_id,
-                'name': display_name(details),
-                'title': display_title(details, index),
-                'kind': kind, 'status': 'in_progress',
+                'sessionUpdate': 'tool_call', **metadata, 'status': 'in_progress',
                 'rawInput': display_input(details),
             })
         try:
             result = pgc.execute_web_session_request(request, self.routing_id, **kwargs)
         except Exception as exc:
-            for call_id in ids:
+            for metadata in tool_metadata:
                 self.server.update(self.session_id, {
-                    'sessionUpdate': 'tool_call_update', 'toolCallId': call_id,
+                    'sessionUpdate': 'tool_call_update', **metadata,
                     'status': 'failed', 'content': acp_content(f'Execution failed: {exc}'),
                 })
             raise
         results = result if isinstance(result, list) else [result]
-        for index, call_id in enumerate(ids):
+        for index, metadata in enumerate(tool_metadata):
             item = results[index] if index < len(results) and isinstance(results[index], dict) else {
                 'ok': False, 'error': 'Skipped or missing tool result',
             }
@@ -420,7 +420,7 @@ class AcpSession:
             success = item.get('ok') is True and not command_failed
             name = calls[index].get('tool', '?')
             self.server.update(self.session_id, {
-                'sessionUpdate': 'tool_call_update', 'toolCallId': call_id,
+                'sessionUpdate': 'tool_call_update', **metadata,
                 'status': 'completed' if success else 'failed',
                 'content': acp_content(display_output(name, item)),
                 'rawOutput': item,

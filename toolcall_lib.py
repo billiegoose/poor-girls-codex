@@ -14,6 +14,7 @@ from typing import Any
 
 DEFAULT_MAX_BYTES = 200_000
 DEFAULT_TIMEOUT = 120
+BASH_SCRIPT_ARGV = ("bash", "-o", "pipefail", "-c")
 
 
 class ToolError(Exception):
@@ -415,7 +416,7 @@ def tool_run(call: dict[str, Any]) -> dict[str, Any]:
         )
     else:
         result = run_process(
-            ["bash", "-o", "pipefail", "-c", str(script)],
+            [*BASH_SCRIPT_ARGV, str(script)],
             cwd=cwd,
             timeout=timeout,
             env=env,

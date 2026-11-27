@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import unittest
 from unittest import mock
 
@@ -155,6 +156,8 @@ class ToolDisplayTests(unittest.TestCase):
                 self.assertEqual(display_name(call), name)
                 self.assertEqual(display_title(call, 0), title)
         self.assertEqual(display_title({'tool': 'read', 'path': 'src/foo.py'}, 0), 'read: src/foo.py')
+        self.assertEqual(display_title({'tool': 'status', 'id': 'check-worktree'}, 0), 'Git status')
+        self.assertEqual(display_title({'tool': 'diff', 'staged': True}, 0), 'Git diff --staged')
 
     def test_tool_output_exposes_real_stdout_stderr_and_exit(self):
         output = display_output('run', {
@@ -184,16 +187,19 @@ class AcpPresentationTests(unittest.TestCase):
         return [json.loads(line) for line in self.wire.getvalue().splitlines()]
 
     def test_run_emits_command_input_and_real_output(self):
+        script = "printf '%s\\n' 'hello world'\nexit 0"
         call = {'session': self.session.routing_id, 'tool': 'run',
-                'id': 'test', 'script': 'printf hello'}
+                'id': 'test', 'script': script}
         result = {'tool': 'run', 'id': 'test', 'ok': True, 'exit_code': 0,
                   'stdout': 'hello', 'stderr': ''}
         with mock.patch.object(acp.pgc, 'execute_web_session_request', return_value=result):
             self.session.tool_request(call)
         start, finish = [event['params']['update'] for event in self.events()]
-        self.assertEqual(start['title'], 'bash: printf hello')
+        self.assertEqual(start['title'], "bash: printf '%s\\n' 'hello world'")
         self.assertEqual(start['name'], 'bash')
-        self.assertEqual(start['rawInput'], {'script': 'printf hello'})
+        self.assertEqual(start['rawInput']['script'], script)
+        self.assertEqual(shlex.split(start['rawInput']['command']),
+                         ['bash', '-o', 'pipefail', '-c', script])
         self.assertEqual(start['status'], 'in_progress')
         self.assertEqual(finish['status'], 'completed')
         self.assertIn('hello', finish['content'][0]['content']['text'])
@@ -220,6 +226,10 @@ class AcpPresentationTests(unittest.TestCase):
         self.assertEqual([event['status'] for event in events[3:]],
                          ['completed', 'completed', 'failed'])
         self.assertEqual(len({event['toolCallId'] for event in events[:3]}), 3)
+        for started, finished in zip(events[:3], events[3:], strict=True):
+            for key in ('toolCallId', 'name', 'title', 'kind'):
+                self.assertEqual(started[key], finished[key])
+        self.assertEqual(events[3]['title'], 'Git status')
         self.assertIn('feature/acp', events[3]['content'][0]['content']['text'])
         self.assertIn('hello', events[4]['content'][0]['content']['text'])
         self.assertIn('Skipped or missing', events[5]['content'][0]['content']['text'])
@@ -232,6 +242,16 @@ class AcpPresentationTests(unittest.TestCase):
         with mock.patch.object(acp.pgc, 'execute_web_session_request', return_value=result):
             self.session.tool_request(call)
         self.assertEqual(self.events()[-1]['params']['update']['status'], 'failed')
+
+    def test_executor_error_preserves_tool_label(self):
+        call = {'session': self.session.routing_id, 'tool': 'diff', 'id': 'review'}
+        with mock.patch.object(acp.pgc, 'execute_web_session_request', side_effect=RuntimeError('failed')):
+            with self.assertRaisesRegex(RuntimeError, 'failed'):
+                self.session.tool_request(call)
+        start, finish = [event['params']['update'] for event in self.events()]
+        self.assertEqual(finish['title'], 'Git diff')
+        self.assertEqual(start['toolCallId'], finish['toolCallId'])
+        self.assertEqual(finish['status'], 'failed')
 
     def test_watcher_callback_reconstructs_from_dom_not_original_api_markdown(self):
         web = WebSession('root', 'Root', mock.Mock())
