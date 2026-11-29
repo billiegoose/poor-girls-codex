@@ -38,6 +38,11 @@ CHROME_CDP_STARTUP_TIMEOUT_SECONDS = 10.0
 CHROME_CDP_RETRY_SECONDS = 0.25
 DEFAULT_SETTLE_SECONDS = 0.35
 DEFAULT_POLL_SECONDS = 1.0
+MARKDOWN_CODE_FENCE = re.compile(
+    r'^[ \t]{0,3}(?P<fence>(?P<marker>[\x60~])(?P=marker){2,})[^\n]*\n'
+    r'(?P<body>.*?)^[ \t]{0,3}(?P=fence)(?P=marker)*[ \t]*\r?$',
+    flags=re.MULTILINE | re.DOTALL,
+)
 CHATGPT_URL = 'https' + '://chatgpt.com/'
 CHATGPT_LOGIN_URL = CHATGPT_URL + 'auth/login'
 CHATGPT_LOGIN_NOTICE = (
@@ -270,6 +275,7 @@ class PendingResponse:
     compact: bool = False
     arms_terminal: bool = True
     images: tuple[ImageAttachment, ...] = ()
+    is_steering: bool = False
 
     def render(self) -> str:
         return self.fallback if self.compact else self.result
@@ -499,7 +505,15 @@ class ChatGPTWeb:
 
         request = contexts[0].request
         options = {'timeout': timeout_ms} if timeout_ms is not None else {}
-        session_response = request.get('https' + '://chatgpt.com/api/auth/session', **options)
+
+        def fetch(url: str, resource: str, **kwargs: Any) -> Any:
+            try:
+                return request.get(url, **options, **kwargs)
+            except Exception as exc:
+                # Playwright's request diagnostics can contain authorization and cookie headers.
+                raise RuntimeError(f'ChatGPT {resource} request failed ({type(exc).__name__})') from None
+
+        session_response = fetch('https' + '://chatgpt.com/api/auth/session', 'session')
         try:
             if not session_response.ok:
                 raise RuntimeError(
@@ -514,10 +528,10 @@ class ChatGPTWeb:
         if not isinstance(access_token, str) or not access_token:
             raise RuntimeError('ChatGPT session did not provide an access token')
 
-        response = request.get(
+        response = fetch(
             'https' + f'://chatgpt.com/backend-api/conversation/{conversation_id}',
+            'conversation',
             headers={'Authorization': f'Bearer {access_token}'},
-            **options,
         )
         try:
             if not response.ok:
@@ -829,11 +843,7 @@ class ChatGPTWeb:
         # A closing fence must be on its own line and at least as long as the opener.
         candidates = [
             match['body'].replace('\u00a0', ' ').strip()
-            for match in re.finditer(
-                r'^[ \t]{0,3}(?P<fence>(?P<marker>[\x60~])(?P=marker){2,})[^\n]*\n'
-                r'(?P<body>.*?)^[ \t]{0,3}(?P=fence)(?P=marker)*[ \t]*\r?$',
-                text, flags=re.MULTILINE | re.DOTALL,
-            )
+            for match in MARKDOWN_CODE_FENCE.finditer(text)
             if match['body'].strip()
         ]
         if candidates:
@@ -1915,6 +1925,14 @@ class WebSessionWatcher:
         root_session_id: str | None = None,
         bootstrap_prompt_for_session: Callable[[str], str] | None = None,
         on_root_terminal: Callable[[WebSession, str], None] | None = None,
+        execute_root_request: Callable[..., Any] | None = None,
+        on_root_result_submitted: Callable[[WebSession], None] | None = None,
+        should_abort: Callable[[], bool] | None = None,
+        root_scan_allowed: Callable[[WebSession], bool] | None = None,
+        before_root_delivery: Callable[[WebSession], bool] | None = None,
+        on_root_steering_submitted: Callable[[WebSession], None] | None = None,
+        defer_tool_request: Callable[..., bool] | None = None,
+        has_outstanding_tools: Callable[[WebSession], bool] | None = None,
         root_conversation_id: str | None = None,
         new_root_conversation: bool = False,
         on_session_attached: Callable[[WebSession], None] | None = None,
@@ -1931,6 +1949,14 @@ class WebSessionWatcher:
         self.root_session_id = root_session_id
         self.bootstrap_prompt_for_session = bootstrap_prompt_for_session
         self.on_root_terminal = on_root_terminal
+        self.execute_root_request = execute_root_request
+        self.on_root_result_submitted = on_root_result_submitted
+        self.should_abort = should_abort or (lambda: False)
+        self.root_scan_allowed = root_scan_allowed
+        self.before_root_delivery = before_root_delivery
+        self.on_root_steering_submitted = on_root_steering_submitted
+        self.defer_tool_request = defer_tool_request
+        self.has_outstanding_tools = has_outstanding_tools or (lambda web: False)
         if new_root_conversation and root_conversation_id is not None:
             raise ValueError('cannot select an existing root conversation with --new')
         self.root_conversation_id = root_conversation_id
@@ -2384,7 +2410,7 @@ class WebSessionWatcher:
         session.next_stall_reload_at = None
 
     def reload_stalled_session(self, session: WebSession, now: float) -> bool:
-        if session.retire_requested:
+        if session.retire_requested or self.has_outstanding_tools(session):
             return False
         # A new user turn reactivates a completed conversation. Failure to read
         # the DOM (for example during an outage) must not disable recovery.
@@ -2435,6 +2461,8 @@ class WebSessionWatcher:
         )
 
     def reload_idle_session(self, session: WebSession, now: float) -> bool:
+        if self.has_outstanding_tools(session):
+            return False
         if (
             not session.stall_terminal
             or session.pending_responses
@@ -2464,6 +2492,10 @@ class WebSessionWatcher:
         return True
 
     def scan_session(self, session: WebSession, now: float) -> bool:
+        if self.should_abort() or (self.root_scan_allowed is not None
+                and session.routing_session_id == self.root_session_id
+                and not self.root_scan_allowed(session)):
+            return False
         if session.next_idle_reload_at is not None:
             latest_user = self.interface.latest_user_message(session)
             if (
@@ -2604,6 +2636,9 @@ class WebSessionWatcher:
                     )
 
             if terminal is not None:
+                if self.has_outstanding_tools(session):
+                    session.settling_fingerprint = None
+                    return False
                 self.note_terminal_response(session)
                 text, fingerprint = terminal
                 if fingerprint in session.seen_fingerprints:
@@ -2689,6 +2724,10 @@ class WebSessionWatcher:
         if now < session.settle_deadline:
             return False
 
+        if self.defer_tool_request is not None and self.interface.is_generating(session):
+            return False
+        if self.should_abort():
+            return False
         # Claim before execution. A failed delivery or repeated poll must never replay effects.
         session.seen_fingerprints.add(fingerprint)
         session.settling_fingerprint = None
@@ -2703,28 +2742,32 @@ class WebSessionWatcher:
         print(flush=True)
         header_prefix = f'{progress_prefix} ' if progress_prefix is not None else ''
         print(f"{header_prefix}{progress_color('tool calls:', '1;35')}", flush=True)
+        execute_kwargs: dict[str, Any] = {'announce': True}
+        if progress_prefix is not None:
+            execute_kwargs['progress_prefix'] = progress_prefix
         if has_orchestration:
             if routing_session_id is None:
                 raise RuntimeError('web orchestration tool call is missing its PGC session id')
-            execute_kwargs = {
-                'announce': True,
-                'tool_executor': lambda call, index: self.execute_orchestration_tool(
-                    session,
-                    routing_session_id,
-                    call,
-                    index,
-                    image_attachments,
-                ),
-            }
-            if progress_prefix is not None:
-                execute_kwargs['progress_prefix'] = progress_prefix
-            result = self.execute_request(request, **execute_kwargs)
+            execute_kwargs['tool_executor'] = lambda call, index: self.execute_orchestration_tool(
+                session, routing_session_id, call, index, image_attachments,
+            )
+        if self.defer_tool_request is not None and self.defer_tool_request(
+            session, snapshot, request, image_attachments, execute_kwargs,
+        ):
+            return True
+        if (self.execute_root_request is not None and snapshot is not None
+                and routing_session_id == self.root_session_id):
+            result = self.execute_root_request(session, snapshot, request, **execute_kwargs)
         else:
-            execute_kwargs = {'announce': True}
-            if progress_prefix is not None:
-                execute_kwargs['progress_prefix'] = progress_prefix
             result = self.execute_request(request, **execute_kwargs)
 
+        return self.publish_tool_result(session, request, result, image_attachments)
+
+    def publish_tool_result(self, session: WebSession, request: Any, result: Any,
+                            image_attachments: list[ImageAttachment]) -> bool:
+        """Browser-thread publication for synchronous or deferred requests."""
+        calls = self.request_calls(request)
+        progress_prefix = self.progress_prefix(session.routing_session_id)
         results = result if isinstance(result, list) else [result]
         successful_handoff = any(
             isinstance(call, dict)
@@ -2807,8 +2850,31 @@ class WebSessionWatcher:
         return delay
 
     def deliver_session(self, session: WebSession, now: float) -> bool:
-        if not session.pending_responses:
+        if self.should_abort():
             return False
+        if (self.before_root_delivery is not None
+                and session.routing_session_id == self.root_session_id
+                and not session.settling_fingerprint
+                and not self.interface.is_generating(session)):
+            self.before_root_delivery(session)
+        if not session.pending_responses or self.should_abort():
+            return False
+        steered = any(response.is_steering for response in session.pending_responses)
+        if (steered or self.defer_tool_request is not None) and (session.settling_fingerprint or self.interface.is_generating(session)):
+            return False
+        if self.defer_tool_request is not None:
+            # A person may be typing directly into ChatGPT while the executor
+            # runs. Never replace their draft with an automatic tool result.
+            draft = self.interface.composer_text(session)
+            if isinstance(draft, str) and draft.strip():
+                return False
+            if self.interface.latest_message_is_assistant(session) is False:
+                return False
+            expectation = session.terminal_expectation
+            if expectation is not None:
+                latest = self.interface.latest_user_message(session)
+                if (isinstance(latest, tuple) and latest[0] == expectation.previous_user_message_id):
+                    return False
         session.next_idle_reload_at = None
         self.raise_if_delivery_timed_out(session, now)
         if now < session.next_delivery_at:
@@ -2878,6 +2944,11 @@ class WebSessionWatcher:
                 submitted_text=submitted_text,
                 previous_user_message_id=previous_user_message_id,
             )
+        if session.routing_session_id == self.root_session_id:
+            if self.on_root_result_submitted is not None:
+                self.on_root_result_submitted(session)
+            if steered and self.on_root_steering_submitted is not None:
+                self.on_root_steering_submitted(session)
         return True
 
     def restart_ready(self) -> bool:
@@ -2937,6 +3008,8 @@ class WebSessionWatcher:
         return False
 
     def step(self) -> bool:
+        if self.should_abort():
+            return False
         now = self.clock()
         for session in self.sessions.values():
             if session.pending_responses:
@@ -2949,6 +3022,8 @@ class WebSessionWatcher:
         # Scan every conversation before delivering anything. A slow/busy tab cannot
         # redirect another tab's state, and simultaneous model turns are observed fairly.
         for session in list(self.sessions.values()):
+            if self.should_abort():
+                return progressed
             if session.retire_requested:
                 try:
                     self.retire_subagent(session)
@@ -2967,6 +3042,8 @@ class WebSessionWatcher:
                 print(f'  [web:{session.label}] scan error: {exc}', flush=True)
 
         for session in list(self.sessions.values()):
+            if self.should_abort():
+                return progressed
             try:
                 progressed = self.deliver_session(session, self.clock()) or progressed
             except DeliveryFailureTimeout:
@@ -2979,6 +3056,8 @@ class WebSessionWatcher:
                 )
 
         for session in list(self.sessions.values()):
+            if self.should_abort():
+                return progressed
             try:
                 progressed = self.reload_stalled_session(session, self.clock()) or progressed
             except DeliveryFailureTimeout:

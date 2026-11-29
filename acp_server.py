@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 import pickle
@@ -15,6 +16,7 @@ import queue
 import secrets
 import select
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -28,7 +30,8 @@ from acp_session_store import AcpSessionStore
 from acp_tool_display import acp_content, display_input, display_name, display_output, display_title
 from chatgpt_web import (
     ChatGPTWeb, DEFAULT_CDP_URL, DEFAULT_SETTLE_SECONDS, THINKING_EFFORTS,
-    IMAGE_MIME_TYPES, MAX_IMAGE_BYTES, MAX_IMAGE_BATCH_BYTES, ImageAttachment,
+    IMAGE_MIME_TYPES, MARKDOWN_CODE_FENCE, MAX_IMAGE_BYTES, MAX_IMAGE_BATCH_BYTES,
+    AssistantSnapshot, ImageAttachment,
     WebSession, WebSessionWatcher, image_attachment_from_bytes, raw_assistant_markdown,
 )
 
@@ -82,7 +85,12 @@ class Turn:
     streamed_observed_text: str = ''
     streamed_user_id: str | None = None
     finished_stream_message_ids: set[str] = field(default_factory=set)
+    pending_tool_prose: tuple[str, Any] | None = None
     images: tuple[ImageAttachment, ...] = ()
+    started: bool = True
+    awaiting_assistant: bool = False
+    cancellation_reported: bool = False
+    steering: list[tuple[str, tuple[ImageAttachment, ...]]] = field(default_factory=list)
 
 
 class AcpSession:
@@ -97,6 +105,8 @@ class AcpSession:
         self.routing_id = routing_id or 'acp-' + secrets.token_hex(12)
         self.conversation_id = conversation_id
         self.turn: Turn | None = None
+        self.next_turn: Turn | None = None
+        self.interrupted_prompt: str | None = None
         self.web: WebSession | None = None
         self.watcher: WebSessionWatcher | None = None
         self.tool_counter = 0
@@ -104,6 +114,8 @@ class AcpSession:
         self.close_request_ids: list[int | str] = []
         self.thinking_effort = thinking_effort
         self.restart_webs: list[WebSession] | None = None
+        # Browser-thread-owned: queued/running batches retain their originating turn.
+        self.async_batches: list[tuple[Turn, WebSession, Any, list[ImageAttachment], Future]] = []
 
     def config_options(self) -> list[dict[str, Any]]:
         return [{
@@ -141,8 +153,9 @@ class AcpSession:
             + '- subagent {name,prompt} - create a ChatGPT subagent.\n'
             + '- restart {} - reload PGC in place after its tool result is acknowledged; '
             + 'the ACP connection and active task continue. Use as a standalone call.\n'
-            + '\nWeb session routing:\n'
-            + f'Every executable Poor Girl\'s Codex request MUST include the exact top-level field "session": "{self.routing_id}". '
+            + '\nTool requests may execute asynchronously. Additional user messages can arrive before earlier tool results. '
+            + 'Continue to honor outstanding work; results identify calls by their ids. Use unique ids across requests.\n'
+            + '\nWeb session routing:\n'            + f'Every executable Poor Girl\'s Codex request MUST include the exact top-level field "session": "{self.routing_id}". '
             + f'This watcher accepts this session and descendants beginning with "{self.routing_id}::". '
             + 'Requests outside this session tree are ignored.\n\n'
             + '---\n\nUser request:\n' + task
@@ -219,12 +232,187 @@ class AcpSession:
                            any(key in item for key in ('session', 'tool', 'calls')) for item in parsed)
         return True
 
+    def turn_update(self, turn: Turn | None, update: dict[str, Any]) -> None:
+        # Serialize publication with cancellation; no old-turn events may arrive
+        # after its terminal reply (T3 attributes updates to the current turn).
+        with self.server.state_lock:
+            if self.turn is turn and (turn is None or not turn.cancelled):
+                self.server.update(self.session_id, update)
+
+    def has_outstanding_tools(self, web: WebSession | None = None) -> bool:
+        return any(web is None or origin is web for _, origin, _, _, _ in self.async_batches)
+
+    def defer_tool_request(self, interface: ChatGPTWeb, web: WebSession, snapshot: AssistantSnapshot | None,
+                           request: Any, images: list[ImageAttachment], kwargs: dict[str, Any]) -> bool:
+        # Direct unit-test callers and the legacy watcher retain synchronous semantics.
+        if threading.current_thread() is not self.server.worker:
+            return False
+        turn = self.turn
+        if turn is None or turn.cancelled:
+            return True
+        if web is self.web and snapshot is not None:
+            self.begin_tool_prose(interface, web, snapshot, request)
+            self.finish_tool_prose(interface, web)
+        original_executor = kwargs.get('tool_executor')
+        def execute(call: dict[str, Any], index: int) -> Any:
+            if turn.cancelled or self.server.stopping.is_set() or web.retire_requested:
+                return {**pgc.skipped_result(call, index), 'error': 'tool no longer belongs to an active turn'}
+            name = call.get('tool')
+            if name in {'subagent', 'handoff', 'restart'}:
+                return self.server.on_browser_thread(self, lambda: original_executor(call, index))
+            if name in {'camera', 'attach_image'}:
+                if name == 'attach_image':
+                    call = {**call, 'path': str(Path(self.cwd) / Path(call['path']).expanduser())}
+                return original_executor(call, index)
+            return self.server.execute_local(self.cwd, call, index)
+        # ACP already emits per-call progress. Avoid sharing the terminal progress
+        # renderer across threads; the browser remains the only DOM owner.
+        future = self.server.tool_executor.submit(self.tool_request, request, owner_turn=turn,
+                                                 tool_executor=execute, announce=False)
+        self.async_batches.append((turn, web, request, images, future))
+        return True
+
+    def drain_tool_results(self) -> None:
+        for batch in list(self.async_batches):
+            turn, web, request, images, future = batch
+            if not future.done():
+                continue
+            # Only this browser worker mutates delivery queues. Claiming occurred
+            # before dispatch, so completed side effects cannot be replayed.
+            try:
+                result = future.result()
+            except Exception as exc:
+                calls, _, single, _ = pgc.request_calls(request)
+                failures = [{**pgc.skipped_result(call, i), 'error': f'tool execution failed: {type(exc).__name__}: {exc}'}
+                            for i, call in enumerate(calls)]
+                result = failures[0] if single else failures
+            if self.watcher is not None and self.turn is turn and not self.closing:
+                if web.conversation_id in self.watcher.sessions or web is self.web:
+                    if not turn.cancelled or web is self.web:
+                        self.watcher.publish_tool_result(web, request, result, images)
+            self.async_batches.remove(batch)
+            turn.completion_candidate = None
+        if not self.async_batches:
+            if self.closing:
+                self.server.jobs.put(('close', self.session_id))
+            elif self.turn is not None and self.turn.cancelled:
+                # Cleanup/promotion is serialized after old side effects unwind.
+                self.server.jobs.put(('cancel', self.session_id))
+
+    def queue_steering(self, prompt: str, images: tuple[ImageAttachment, ...]) -> bool:
+        # Called with state_lock held. Acceptance does not stop any work.
+        turn = self.turn
+        if self.closing or turn is None or turn.cancelled:
+            return False
+        turn.steering.append((prompt, images))
+        return True
+
+    def collect_steering(self, web: WebSession) -> bool:
+        """Worker only: move accepted messages into the normal delivery queue."""
+        from chatgpt_web import PendingResponse
+        with self.server.state_lock:
+            turn = self.turn
+            if turn is None or turn.cancelled or web is not self.web or not turn.steering:
+                return False
+            for prompt, images in turn.steering:
+                text = '[Additional user message]\n' + prompt
+                web.pending_responses.append(PendingResponse(text, text, images=images, is_steering=True))
+            turn.steering.clear()
+            turn.completion_candidate = None
+            return True
+
+    def prepare_steering_delivery(self, interface: ChatGPTWeb, web: WebSession) -> bool:
+        turn = self.turn
+        if turn is None or turn.cancelled or not turn.steering or turn.awaiting_assistant:
+            return False
+        # If a plain assistant response just ended, flush its withheld final
+        # blocks before the new user message. finish_turn sees the queued steer
+        # and leaves the original ACP request open.
+        if not web.pending_responses and isinstance(interface, ChatGPTWeb):
+            self.refresh_turn_user_id(interface)
+            snapshot = interface.latest_assistant_snapshot(web)
+            if turn.user_id is None or snapshot is None or not interface.latest_message_is_assistant(web):
+                return False
+            if self.validate_snapshot_request(interface, snapshot):
+                # The browser has finished writing a request and the executor
+                # already owns it. Send steering without waiting for its results.
+                if not self.has_outstanding_tools(web):
+                    return False
+                self.finish_tool_prose(interface, web)
+                return self.collect_steering(web)
+            result = interface.terminal_response_from_snapshot(web, snapshot, turn.user_id)
+            if result is None:
+                return False
+            if snapshot.message_id not in turn.finished_stream_message_ids:
+                self.finish_dom_response(interface, web, result[0], snapshot.message_id)
+                self._close_stream_message()
+        return self.collect_steering(web)
+
+    def steering_submitted(self, web: WebSession) -> None:
+        turn = self.turn
+        if turn is None or turn.cancelled or web is not self.web:
+            return
+        expectation = web.terminal_expectation
+        if expectation is not None:
+            turn.previous_user_id = expectation.previous_user_message_id
+            turn.user_id = None
+            turn.awaiting_assistant = True
+        turn.completion_candidate = None
+        self._close_stream_message()
+
+    def finish_turn(self, turn: Turn, *, error: str | None = None) -> None:
+        with self.server.state_lock:
+            if self.turn is not turn or turn.cancelled:
+                return
+            if error is None and (turn.steering or self.has_outstanding_tools()
+                                  or (self.web is not None and self.web.pending_responses)):
+                return
+            self.turn = None
+            if error is None:
+                self.server.respond(turn.request_id, {'stopReason': 'end_turn'})
+            else:
+                self.server.error(turn.request_id, -32000, error)
+
+    def acknowledge_cancel(self) -> bool:
+        """Reader-thread operation: terminate the ACP request, not the browser."""
+        with self.server.state_lock:
+            turn = self.next_turn if self.next_turn is not None else self.turn
+            if turn is None or turn.cancellation_reported:
+                return False
+            turn.cancelled = True
+            turn.steering.clear()
+            turn.cancellation_reported = True
+            if self.next_turn is turn:
+                self.next_turn = None
+            self.server.respond(turn.request_id, {'stopReason': 'cancelled'})
+            return turn is self.turn
+
+    def watcher_aborted(self) -> bool:
+        return (self.turn is None or not self.turn.started or self.turn.cancelled
+                or self.closing or self.server.stopping.is_set())
+
+    def root_scan_allowed(self, interface: ChatGPTWeb, web: WebSession) -> bool:
+        # A previous assistant message can remain mounted after a replacement
+        # prompt is sent. Never execute it as part of the replacement turn.
+        if self.watcher_aborted():
+            return False
+        turn = self.turn
+        if not isinstance(interface, ChatGPTWeb) or not turn.awaiting_assistant:
+            return True
+        self.refresh_turn_user_id(interface)
+        latest = interface.latest_user_message(web)
+        if not (turn.user_id and latest and latest[0] == turn.user_id
+                and interface.latest_message_is_assistant(web)):
+            return False
+        turn.awaiting_assistant = False
+        return True
+
     def _emit_markdown(self, markdown: str) -> None:
         turn = self.turn
         if turn is None or not markdown:
             return
         delta = ('\n\n' if turn.streamed_markdown else '') + markdown
-        self.server.update(self.session_id, {
+        self.turn_update(turn, {
             'sessionUpdate': 'agent_message_chunk',
             'content': {'type': 'text', 'text': delta},
         })
@@ -295,7 +483,8 @@ class AcpSession:
         self.refresh_turn_user_id(interface)
         latest = interface.latest_user_message(web)
         if (turn.user_id is None or latest is None or latest[0] != turn.user_id
-            or web.pending_responses or web.retire_requested):
+            or (web.pending_responses and self.watcher is not None and self.watcher.defer_tool_request is None)
+            or web.retire_requested):
             return
         if turn.streamed_user_id not in (None, turn.user_id):
             self._close_stream_message()
@@ -318,12 +507,90 @@ class AcpSession:
             if turn.streamed_message_id == change['id']:
                 turn.streamed_observed_text = str(change.get('text', ''))
 
+    def tool_prose_blocks(
+        self, interface: ChatGPTWeb, web: WebSession, message_id: str, request: Any,
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]] | None:
+        """Locate the executed JSON so the surrounding prose can be streamed safely."""
+        from acp_markdown import html_to_markdown
+
+        def matches(source: str) -> bool:
+            try:
+                return json.loads(source) == request
+            except ValueError:
+                return False
+
+        try:
+            record = interface.final_assistant_blocks(web, message_id)
+        except Exception as exc:
+            print(f'  [acp] tool prose snapshot unavailable: {type(exc).__name__}', file=sys.stderr)
+            return None
+        blocks = record.get('blocks') if isinstance(record, dict) else None
+        if not isinstance(blocks, list) or any(
+            not isinstance(block, dict) or not isinstance(block.get('html'), str) for block in blocks
+        ):
+            return None
+        for index, block in enumerate(blocks):
+            text = str(block.get('text') or '')
+            markdown = (html_to_markdown(block['html']) or text).strip()
+            for fence in MARKDOWN_CODE_FENCE.finditer(markdown):
+                if matches(fence['body']):
+                    prefix = markdown[:fence.start()].strip()
+                    suffix = markdown[fence.end():].strip()
+                    before, after = blocks[:index], blocks[index + 1:]
+                    if prefix:
+                        before.append({'html': '', 'text': prefix})
+                    if suffix:
+                        after.insert(0, {'html': '', 'text': suffix})
+                    return before, after
+            if any(matches(value.strip().removeprefix('JSON\n')) for value in (markdown, text)):
+                return blocks[:index], blocks[index + 1:]
+        return None
+
+    def begin_tool_prose(
+        self, interface: ChatGPTWeb, web: WebSession, snapshot: AssistantSnapshot,
+        request: Any,
+    ) -> None:
+        turn = self.turn
+        message_id = snapshot.message_id
+        if (turn is not None and not turn.cancelled and self.web is web and message_id
+                and message_id not in turn.finished_stream_message_ids):
+            self.finish_tool_prose(interface, web)
+            turn.pending_tool_prose = (message_id, request)
+            blocks = self.tool_prose_blocks(interface, web, message_id, request)
+            if blocks is not None:
+                self.stream_blocks(message_id, blocks[0], final=True)
+    def tool_request_from_watcher(
+        self, interface: ChatGPTWeb, web: WebSession, snapshot: AssistantSnapshot,
+        request: Any, **kwargs: Any,
+    ) -> Any:
+        self.begin_tool_prose(interface, web, snapshot, request)
+        try:
+            return self.tool_request(request, **kwargs)
+        except Exception:
+            self.finish_tool_prose(interface, web)
+            raise
+
+    def finish_tool_prose(self, interface: ChatGPTWeb, web: WebSession) -> None:
+        turn = self.turn
+        if turn is None or turn.cancelled or self.web is not web or turn.pending_tool_prose is None:
+            return
+        message_id, request = turn.pending_tool_prose
+        turn.pending_tool_prose = None
+        blocks = self.tool_prose_blocks(interface, web, message_id, request)
+        if blocks is not None:
+            self.stream_blocks(message_id, blocks[0] + blocks[1], final=True)
+        if turn.streamed_message_id == message_id:
+            self._close_stream_message()
+
     def finish_dom_response(self, interface: ChatGPTWeb, web: WebSession,
                             text: str, message_id: str | None, *,
                             from_transcript: bool = False) -> None:
         """Finalize verified terminal prose, even after intermediate messages."""
         turn = self.turn
         if turn is None or turn.cancelled:
+            return
+        if message_id and message_id in turn.finished_stream_message_ids:
+            self.finish_turn(turn)
             return
         final_html = ''
         completed_from_blocks = False
@@ -351,7 +618,7 @@ class AcpSession:
                 if prefix and fallback.startswith(prefix):
                     suffix = fallback[len(prefix):]
                     if suffix:
-                        self.server.update(self.session_id, {
+                        self.turn_update(turn, {
                             'sessionUpdate': 'agent_message_chunk',
                             'content': {'type': 'text', 'text': suffix},
                         })
@@ -366,14 +633,14 @@ class AcpSession:
             try:
                 from acp_markdown import html_to_markdown
                 from acp_markdown_diagnostics import difference_percent, save_markdown_regression
-                payload = interface.fetch_conversation_payload(web.conversation_id)
+                payload = interface.fetch_conversation_payload(web.conversation_id, timeout_ms=_TRANSCRIPT_REQUEST_TIMEOUT_MS)
                 original_md = raw_assistant_markdown(payload, message_id)
                 if original_md is not None:
                     final_markdown = html_to_markdown(final_html)
                     discrepancy = difference_percent(original_md, final_markdown)
                     if discrepancy:
                         test_file = save_markdown_regression(original_md, final_markdown, final_html)
-                        self.server.update(self.session_id, {
+                        self.turn_update(turn, {
                             'sessionUpdate': 'agent_message_chunk',
                             'content': {'type': 'text', 'text': (
                                 f'\n\n({discrepancy:g}% of Markdown reconstructed differently. '
@@ -381,10 +648,19 @@ class AcpSession:
                         })
             except Exception as exc:
                 print(f'  [acp] optional Markdown diagnostic failed: {exc}', file=sys.stderr)
-        self.server.respond(turn.request_id, {'stopReason': 'end_turn'})
-        self.turn = None
+        if message_id:
+            # The verified terminal text is authoritative. Do not flush a
+            # withheld, possibly stale DOM tail after publishing that text.
+            turn.finished_stream_message_ids.add(message_id)
+            turn.streamed_message_id = None
+            turn.streamed_blocks.clear()
+            turn.streamed_snapshot_blocks.clear()
+            turn.streamed_observed_text = ''
+            turn.stream_disabled = False
+        self.finish_turn(turn)
 
-    def tool_request(self, request: Any, **kwargs: Any) -> Any:
+    def tool_request(self, request: Any, *, owner_turn: Turn | None = None, **kwargs: Any) -> Any:
+        turn = owner_turn if owner_turn is not None else self.turn
         calls, _, _, _ = pgc.request_calls(request)
         tool_metadata: list[dict[str, str]] = []
         for index, call in enumerate(calls):
@@ -398,15 +674,26 @@ class AcpSession:
                 'name': display_name(details), 'title': display_title(details, index), 'kind': kind,
             }
             tool_metadata.append(metadata)
-            self.server.update(self.session_id, {
+            self.turn_update(turn, {
                 'sessionUpdate': 'tool_call', **metadata, 'status': 'in_progress',
                 'rawInput': display_input(details),
             })
+        # A batch may contain multiple independent side effects. Let the call
+        # already executing finish, but never start another after cancellation.
+        executor = kwargs.get('tool_executor') or pgc.toolcall_lib.execute
+
+        def execute_if_current(call: dict[str, Any], index: int) -> Any:
+            if turn is not None and turn.cancelled:
+                return {**pgc.skipped_result(call, index), 'error': 'skipped because ACP turn was cancelled'}
+            return executor(call, index)
+
+        if turn is not None:
+            kwargs['tool_executor'] = execute_if_current
         try:
             result = pgc.execute_web_session_request(request, self.routing_id, **kwargs)
         except Exception as exc:
             for metadata in tool_metadata:
-                self.server.update(self.session_id, {
+                self.turn_update(turn, {
                     'sessionUpdate': 'tool_call_update', **metadata,
                     'status': 'failed', 'content': acp_content(f'Execution failed: {exc}'),
                 })
@@ -419,7 +706,7 @@ class AcpSession:
             command_failed = calls[index].get('tool') == 'run' and item.get('exit_code', 0) != 0
             success = item.get('ok') is True and not command_failed
             name = calls[index].get('tool', '?')
-            self.server.update(self.session_id, {
+            self.turn_update(turn, {
                 'sessionUpdate': 'tool_call_update', **metadata,
                 'status': 'completed' if success else 'failed',
                 'content': acp_content(display_output(name, item)),
@@ -436,7 +723,19 @@ class AcpSession:
                 root_session_id=self.routing_id,
                 bootstrap_prompt_for_session=pgc.subagent_web_bootstrap_prompt,
                 on_root_terminal=lambda web, text: self.complete_from_watcher(interface, web, text),
+                execute_root_request=lambda web, snapshot, request, **kwargs: self.tool_request_from_watcher(
+                    interface, web, snapshot, request, **kwargs,
+                ),
+                on_root_result_submitted=lambda web: self.finish_tool_prose(interface, web),
                 managed_only=True,
+                should_abort=self.watcher_aborted,
+                root_scan_allowed=lambda web: self.root_scan_allowed(interface, web),
+                before_root_delivery=lambda web: self.prepare_steering_delivery(interface, web),
+                on_root_steering_submitted=self.steering_submitted,
+                defer_tool_request=(lambda web, snapshot, request, images, kwargs:
+                    self.defer_tool_request(interface, web, snapshot, request, images, kwargs))
+                    if threading.current_thread() is self.server.worker else None,
+                has_outstanding_tools=self.has_outstanding_tools,
             )
 
     def restart_snapshot(self) -> dict[str, Any]:
@@ -453,6 +752,8 @@ class AcpSession:
             'session_id': self.session_id, 'cwd': self.cwd, 'routing_id': self.routing_id,
             'conversation_id': self.conversation_id, 'thinking_effort': self.thinking_effort,
             'turn': vars(self.turn).copy() if self.turn is not None else None,
+            'next_turn': vars(self.next_turn).copy() if self.next_turn is not None else None,
+            'interrupted_prompt': self.interrupted_prompt,
             'tool_counter': self.tool_counter, 'closing': self.closing,
             'close_request_ids': self.close_request_ids.copy(), 'webs': webs,
         }
@@ -484,23 +785,31 @@ class AcpSession:
         self.restart_webs = None
 
     def notify_login_required(self, message: str) -> None:
-        self.server.update(self.session_id, {
+        self.turn_update(self.turn, {
             'sessionUpdate': 'agent_message_chunk',
             'content': {'type': 'text', 'text': message + '\n\n'},
         })
 
     def start(self, interface: ChatGPTWeb) -> None:
-        assert self.turn is not None
+        turn = self.turn
+        assert turn is not None
         self.sync_thinking_effort()
-        browser_prompt = strip_pull_request_linking(self.turn.prompt)
+        browser_prompt = strip_pull_request_linking(turn.prompt)
+        if self.interrupted_prompt is not None:
+            browser_prompt = ('[Context: previous request was cancelled before startup completed. '
+                              'Do not execute it independently of the new instruction.]\n'
+                              + self.interrupted_prompt + '\n\n[New user instruction]\n' + browser_prompt)
+        images = turn.images
         self.ensure_watcher(interface)
 
         def should_abort() -> bool:
             return (
                 self.server.stopping.is_set() or self.closing
-                or self.turn is None or self.turn.cancelled
+                or self.turn is not turn or turn.cancelled
             )
 
+        if should_abort():
+            return
         if self.web is None and self.conversation_id is not None:
             # Reattach to the original conversation after the ACP subprocess
             # exits. Never replace a known conversation with an empty one.
@@ -546,7 +855,7 @@ class AcpSession:
             web = interface.create_root_conversation(
                 self.bootstrap(browser_prompt),
                 thinking_effort=self.thinking_effort,
-                images=self.turn.images,
+                images=images,
                 should_abort=should_abort,
                 on_login_required=self.notify_login_required,
             )
@@ -557,16 +866,36 @@ class AcpSession:
             self.watcher.bind_routing_session(web, self.routing_id)
             self.watcher.note_forward_progress(web, time.monotonic())
         else:
-            if interface.is_generating(self.web):
-                raise RuntimeError('ChatGPT is still generating the previous response')
+            deadline = time.monotonic() + 30.0
+            while interface.is_generating(self.web):
+                if should_abort():
+                    return
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('ChatGPT did not stop generating the previous response')
+                self.stop_generation(interface, self.web)
+                self.web.page.wait_for_timeout(100)
+            if should_abort():
+                return
             latest = interface.latest_user_message(self.web)
-            self.turn.previous_user_id = latest[0] if latest else None
+            turn.previous_user_id = latest[0] if latest else None
             self.web.terminal_expectation = None
-            if self.turn.images:
-                interface.submit(self.web, browser_prompt, images=self.turn.images)
+            turn.awaiting_assistant = True
+            pending = list(self.web.pending_responses)
+            if pending:
+                browser_prompt = ('[Tool results from the interrupted ACP turn; do not repeat completed calls.]\n'
+                                  + '\n'.join(response.render().rstrip('\n') for response in pending)
+                                  + '\n\n[Replacement user instruction]\n' + browser_prompt)
+                images = tuple(image for response in pending for image in response.images) + images
+            if images:
+                interface.submit(self.web, browser_prompt, images=images)
             else:
                 interface.submit(self.web, browser_prompt)
+            for response in pending:
+                response.set_status('[sent with replacement prompt]')
+            self.web.pending_responses.clear()
+            self.web.last_submitted_responses.clear()
             self.watcher.note_forward_progress(self.web, time.monotonic())
+        self.interrupted_prompt = None
 
     def complete(self, text: str) -> None:
         """Legacy plain-text completion when no matching DOM snapshot is available."""
@@ -586,12 +915,11 @@ class AcpSession:
         else:
             self._close_stream_message()
             self._emit_markdown(text)
-        self.server.respond(turn.request_id, {'stopReason': 'end_turn'})
-        self.turn = None
+        self.finish_turn(turn)
 
     def complete_from_watcher(self, interface: ChatGPTWeb, web: WebSession, text: str) -> None:
         """Finish an already validated terminal response using only its DOM."""
-        if self.turn is None or self.web is not web:
+        if self.watcher_aborted() or self.web is not web:
             return
         snapshot = None
         try:
@@ -622,12 +950,21 @@ class AcpSession:
                 # A verified submission can also catch up after a missed DOM update.
                 turn.user_id = latest[0]
                 expectation.user_message_id = latest[0]
+            elif (threading.current_thread() is self.server.worker and latest[0] is not None
+                  and (self.has_outstanding_tools(web) or web.pending_responses)):
+                # A human can submit directly in the ChatGPT tab while tools run.
+                # Their newer user message is part of this same logical ACP turn.
+                self.finish_tool_prose(interface, web)
+                self._close_stream_message()
+                turn.user_id = latest[0]
+                turn.completion_candidate = None
+                web.terminal_expectation = None
 
     def recover_completion(self, interface: ChatGPTWeb) -> bool:
         """Close stalled tool turns using ChatGPT's persisted completion state."""
         turn, web = self.turn, self.web
         if (turn is None or turn.cancelled or web is None or web.terminal_expectation is None
-                or web.pending_responses or web.retire_requested or web.stall_started_at is None):
+                or self.has_outstanding_tools() or web.pending_responses or web.retire_requested or web.stall_started_at is None):
             return False
         now = time.monotonic()
         if now < max(turn.next_transcript_check_at, web.stall_started_at + _TRANSCRIPT_CHECK_INTERVAL):
@@ -654,13 +991,15 @@ class AcpSession:
 
     def check_completion(self, interface: ChatGPTWeb) -> None:
         turn, web = self.turn, self.web
-        if turn is None or web is None:
+        if turn is None or turn.cancelled or not turn.started or web is None:
+            return
+        if turn.awaiting_assistant and not self.root_scan_allowed(interface, web):
             return
         self.refresh_turn_user_id(interface)
         if turn.user_id is None or interface.is_generating(web) is True:
             turn.completion_candidate = None
             return
-        if web.pending_responses or web.retire_requested:
+        if self.has_outstanding_tools() or web.pending_responses or web.retire_requested:
             turn.completion_candidate = None
             return
         snapshot = interface.latest_assistant_snapshot(web)
@@ -684,23 +1023,54 @@ class AcpSession:
     def validate_snapshot_request(self, interface: ChatGPTWeb, snapshot: Any) -> bool:
         return interface.valid_request_from_snapshot(snapshot, self.validate) is not None
 
+    @staticmethod
+    def stop_generation(interface: ChatGPTWeb, web: WebSession) -> None:
+        try:
+            button = interface.stop_button(web.page)
+            if button.count() and button.last.is_visible():
+                button.last.evaluate('element => element.click()', timeout=1000)
+        except Exception as exc:
+            print(f'  [acp] unable to stop ChatGPT generation: {type(exc).__name__}', file=sys.stderr)
+
     def cancel(self, interface: ChatGPTWeb | None) -> None:
+        """Worker-only cleanup, after any in-flight browser/tool operation unwinds."""
         turn = self.turn
-        if turn is None:
+        if turn is None or not turn.cancelled or self.has_outstanding_tools():
             return
-        turn.cancelled = True
+        if self.web is None and self.conversation_id is None and not self.closing:
+            original = strip_pull_request_linking(turn.prompt)
+            self.interrupted_prompt = '\n\n'.join(filter(None, (self.interrupted_prompt, original)))
         if interface is not None and self.web is not None:
-            try:
-                button = interface.stop_button(self.web.page)
-                if button.count() and button.last.is_visible():
-                    button.last.evaluate('element => element.click()')
-            except Exception as exc:
-                print(f'  [acp] unable to stop ChatGPT generation: {exc}', file=sys.stderr)
-            self.web.pending_responses.clear()
+            self.stop_generation(interface, self.web)
+            self.web.pending_responses = [r for r in self.web.pending_responses if not r.is_steering]
             self.web.last_submitted_responses.clear()
             self.web.terminal_expectation = None
-        self.server.respond(turn.request_id, {'stopReason': 'cancelled'})
-        self.turn = None
+            self.web.settling_fingerprint = None
+            self.web.next_idle_reload_at = None
+            self.web.delivery_attempt = 0
+            self.web.next_delivery_at = 0.0
+            self.web.delivery_failure_started_at = None
+            WebSessionWatcher.note_terminal_response(self.web)
+            if self.watcher is not None:
+                self.watcher.restart_session = None
+                self.watcher.restart_acknowledgement = None
+                for child in list(self.watcher.sessions.values()):
+                    if child is self.web:
+                        continue
+                    child.retire_requested = True
+                    self.stop_generation(interface, child)
+                    try:
+                        self.watcher.retire_subagent(child)
+                    except Exception as exc:
+                        print(f'  [acp] cancelled subagent cleanup: {type(exc).__name__}', file=sys.stderr)
+        with self.server.state_lock:
+            if not turn.cancellation_reported:
+                turn.cancellation_reported = True
+                self.server.respond(turn.request_id, {'stopReason': 'cancelled'})
+            if self.turn is turn:
+                self.turn = None
+                if self.next_turn is not None and not self.closing:
+                    self.server.jobs.put(('prompt', self.session_id))
 
     def close_owned_tabs(self) -> None:
         """Close only pages created for this ACP session, on the Playwright thread.
@@ -761,10 +1131,55 @@ class AcpServer:
         self.stopping = threading.Event()
         self.restarting = threading.Event()
         self.worker: threading.Thread | None = None
+        self.tool_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pgc-local-tool')
+        self.browser_calls: queue.Queue = queue.Queue()
         self.input_buffer = bytearray()
 
+    @staticmethod
+    def execute_local(cwd: str, call: dict[str, Any], index: int) -> Any:
+        # A child interpreter gives the existing tool library its own cwd,
+        # without changing the browser/reader process's working directory.
+        module_dir = str(Path(pgc.toolcall_lib.__file__).resolve().parent)
+        code = ('import json,sys; sys.path.insert(0,sys.argv[1]); '
+                'from toolcall_lib import execute; '
+                'json.dump(execute(json.load(sys.stdin),int(sys.argv[2])),sys.stdout)')
+        proc = subprocess.run([sys.executable, '-c', code, module_dir, str(index)],
+                              input=json.dumps(call), text=True, capture_output=True, cwd=cwd)
+        if proc.returncode != 0:
+            return {**pgc.skipped_result(call, index), 'error': f'local tool process exited {proc.returncode}: {proc.stderr[-2000:]}'}
+        return json.loads(proc.stdout)
+
+    def on_browser_thread(self, session: AcpSession, operation: Callable[[], Any]) -> Any:
+        future = Future()
+        self.browser_calls.put((session, operation, future))
+        while not self.stopping.is_set():
+            try:
+                return future.result(timeout=0.15)
+            except TimeoutError:
+                if future.done():
+                    raise
+        future.cancel()
+        raise RuntimeError('ACP server is stopping')
+
+    def drain_browser_calls(self) -> None:
+        while True:
+            try:
+                session, operation, future = self.browser_calls.get_nowait()
+            except queue.Empty:
+                return
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                if session.watcher_aborted():
+                    raise RuntimeError('ACP turn was cancelled')
+                future.set_result(self.in_workspace(session, operation))
+            except Exception as exc:
+                future.set_exception(exc)
+
     def restart_ready(self) -> bool:
-        """The single browser worker is between tools, with all deliveries drained."""
+        """No live tool work can cross an exec handoff."""
+        if not self.browser_calls.empty() or any(s.has_outstanding_tools() for s in list(self.sessions.values())):
+            return False
         watchers = [s.watcher for s in list(self.sessions.values()) if s.watcher is not None]
         requested = [w for w in watchers if w.restart_session is not None]
         return bool(requested) and all(w.restart_ready() for w in requested) and not any(
@@ -793,6 +1208,8 @@ class AcpServer:
                 conversation_id=item['conversation_id'], thinking_effort=item['thinking_effort'],
             )
             session.turn = Turn(**item['turn']) if item['turn'] is not None else None
+            session.next_turn = Turn(**item['next_turn']) if item.get('next_turn') is not None else None
+            session.interrupted_prompt = item.get('interrupted_prompt')
             session.tool_counter = item['tool_counter']
             session.closing = item['closing']
             session.close_request_ids = item['close_request_ids']
@@ -920,6 +1337,7 @@ class AcpServer:
                     },
                     'agentInfo': {'name': 'poor-girls-codex', 'title': "Poor Girl's Codex", 'version': '0.1.0'},
                     'authMethods': [],
+                    '_meta': {'pgc/steering': {'method': '_pgc/steer', 'interruptsTools': False}},
                 })
                 return
             if not self.initialized:
@@ -996,18 +1414,33 @@ class AcpServer:
                 if session.closing:
                     self.error(request_id, -32000, 'This session is closing')
                     return
-                if session.turn is not None:
-                    self.error(request_id, -32000, 'A prompt is already running in this session')
-                    return
                 prompt, images = self.prompt_content(params.get('prompt'))
-                session.turn = Turn(request_id, prompt, images=images)
-                self.jobs.put(('prompt', session.session_id))
+                with self.state_lock:
+                    if session.next_turn is not None or (session.turn is not None and not session.turn.cancelled):
+                        self.error(request_id, -32000, 'A prompt is already running in this session')
+                        return
+                    turn = Turn(request_id, prompt, images=images, started=False)
+                    if session.turn is None:
+                        session.turn = turn
+                    else:
+                        session.next_turn = turn
+                    self.jobs.put(('prompt', session.session_id))
                 self.ensure_worker()
+                return
+            if method == '_pgc/steer':
+                if not is_request:
+                    return
+                session = self.get_session(params)
+                prompt, images = self.prompt_content(params.get('prompt'))
+                with self.state_lock:
+                    if not session.queue_steering(prompt, images):
+                        self.error(request_id, -32000, 'No active ACP turn to steer')
+                    else:
+                        self.respond(request_id, {'status': 'queued'})
                 return
             if method == 'session/cancel':
                 session = self.get_session(params)
-                if session.turn is not None:
-                    session.turn.cancelled = True
+                if session.acknowledge_cancel():
                     self.jobs.put(('cancel', session.session_id))
                 return
             if method == 'session/close':
@@ -1024,8 +1457,11 @@ class AcpServer:
                 if session.closing:
                     return
                 session.closing = True
-                if session.turn is not None:
-                    session.turn.cancelled = True
+                with self.state_lock:
+                    if session.next_turn is not None:
+                        session.acknowledge_cancel()
+                    if session.turn is not None:
+                        session.turn.cancelled = True
                 if session.web is None and session.turn is None:
                     self.finish_close(session, None)
                 else:
@@ -1048,6 +1484,8 @@ class AcpServer:
         return self.sessions[session_id]
 
     def finish_close(self, session: AcpSession, interface: ChatGPTWeb | None) -> None:
+        if session.has_outstanding_tools():
+            return
         session.cancel(interface)
         try:
             session.close_owned_tabs()
@@ -1080,12 +1518,18 @@ class AcpServer:
                 except Exception as exc:
                     # Fail outstanding requests explicitly instead of replaying
                     # side-effectful tools or submitting the user prompt twice.
-                    for session in list(self.sessions.values()):
-                        if session.turn is not None:
-                            self.error(session.turn.request_id, -32000, f'ACP restart reconnect: {exc}')
-                            session.turn = None
+                    with self.state_lock:
+                        for session in list(self.sessions.values()):
+                            for turn in (session.turn, session.next_turn):
+                                if turn is not None and not turn.cancellation_reported:
+                                    self.error(turn.request_id, -32000, f'ACP restart reconnect: {exc}')
+                            session.turn = session.next_turn = None
                     print(f'  [acp] restart reconnect failed: {exc}', file=sys.stderr)
             while not self.stopping.is_set():
+                self.drain_browser_calls()
+                for session in list(self.sessions.values()):
+                    if session.async_batches:
+                        session.drain_tool_results()
                 if self.restart_ready():
                     self.restarting.set()
                     break
@@ -1100,7 +1544,20 @@ class AcpServer:
                             session.cancel(interface)
                         elif action == 'close':
                             self.finish_close(session, interface)
-                        elif action == 'prompt' and session.turn is not None and not session.turn.cancelled and not session.closing:
+                        elif action == 'prompt' and not session.closing:
+                            # Cancel jobs are FIFO, but a prompt can have been
+                            # queued before cancellation reached the worker.
+                            if session.turn is not None and session.turn.cancelled:
+                                session.cancel(interface)
+                                if session.turn is not None:
+                                    continue
+                            with self.state_lock:
+                                if session.turn is None and session.next_turn is not None:
+                                    session.turn, session.next_turn = session.next_turn, None
+                                turn = session.turn
+                                if turn is None or turn.cancelled or turn.started:
+                                    continue
+                                turn.started = True
                             first_start = session.web is None
                             try:
                                 if interface is None:
@@ -1118,8 +1575,7 @@ class AcpServer:
                                 ):
                                     session.cancel(interface)
                                 elif session.turn is not None:
-                                    self.error(session.turn.request_id, -32000, f'ChatGPT browser: {exc}')
-                                    session.turn = None
+                                    session.finish_turn(turn, error=f'ChatGPT browser: {exc}')
                 if interface is None:
                     continue
                 for session in list(self.sessions.values()):
@@ -1128,11 +1584,19 @@ class AcpServer:
                     if session.turn.cancelled:
                         session.cancel(interface)
                         continue
+                    if not session.turn.started:
+                        continue
                     try:
                         session.sync_thinking_effort()
                         if session.recover_completion(interface):
                             continue
-                        self.in_workspace(session, lambda: (session.observe_stream(interface), session.watcher.step(), session.check_completion(interface)))
+                        def step() -> None:
+                            session.observe_stream(interface)
+                            if not session.watcher_aborted():
+                                session.watcher.step()
+                            if not session.watcher_aborted():
+                                session.check_completion(interface)
+                        self.in_workspace(session, step)
                     except Exception as exc:
                         print(f'  [acp:{session.session_id}] watcher error: {exc}', file=sys.stderr)
                         # Retain the active turn: transient browser errors may recover.
@@ -1200,6 +1664,7 @@ class AcpServer:
             self.stopping.set()
             if self.worker is not None:
                 self.worker.join(timeout=10)
+            self.tool_executor.shutdown(wait=False, cancel_futures=True)
 
 
 def serve_stdio(*, cdp_url: str = DEFAULT_CDP_URL) -> None:

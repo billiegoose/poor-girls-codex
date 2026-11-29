@@ -1,0 +1,58 @@
+--- a/packages/provider-acp/src/server/adapter.ts
++++ b/packages/provider-acp/src/server/adapter.ts
+@@ -9202,8 +9202,28 @@
+         rememberTerminalEnvironment(started.sessionId, yield* readMcpContext(input.threadId));
+         yield* runtime.drainEvents;
+         const steersWithPrompt = flavor.steersWithPrompt?.(started.initializeResult) === true;
++        // ACP Registry agents may explicitly advertise a non-cancelling extension.
++        const pgcSteering = Schema.is(Schema.Struct({
++          "pgc/steering": Schema.Struct({
++            method: Schema.Literal("_pgc/steer"),
++            interruptsTools: Schema.Literal(false),
++          }),
++        }))(started.initializeResult._meta);
+         const capabilities = negotiatedCapabilities(
+-          yield* readCapabilities,
++          pgcSteering
++            ? (() => {
++                const base = flavor.capabilities;
++                return {
++                  ...base,
++                  turns: {
++                    ...base.turns,
++                    supportsActiveSteering: true,
++                    activeSteeringInterruptsTools: false,
++                    supportsSteeringByInterruptRestart: false,
++                  },
++                };
++              })()
++            : yield* readCapabilities,
+           started,
+           flavor.modelOptionArrivesLate === true,
+           flavor.forkFromTurn?.supported(started.initializeResult) === true,
+@@ -11572,7 +11592,24 @@
+           steerTurn: Effect.fn("AcpAdapterV2.steerTurn")(
+             function* (turnInput) {
+               if (steersWithPrompt) return yield* steerWithPrompt(turnInput);
+-              const steering = flavor.steering;
++              const steering: AcpAdapterV2Flavor["steering"] = pgcSteering
++                ? {
++                    send: (runtime, sessionId, text, images) =>
++                      runtime.request("_pgc/steer", {
++                        sessionId,
++                        prompt: [{ type: "text", text }, ...images],
++                      }).pipe(Effect.flatMap((result) =>
++                        Schema.is(Schema.Struct({ result: Schema.Struct({ status: Schema.Literal("queued") }) }))(result)
++                          ? Effect.succeed(undefined)
++                          : Effect.fail(new EffectAcpErrors.AcpRequestError({
++                              code: -32603,
++                              errorMessage: "Agent did not accept the additive steering message.",
++                              method: "_pgc/steer",
++                              data: result,
++                            })),
++                      )),
++                  }
++                : flavor.steering;
+               // A text-only steer leaves attachments to the orchestrator's restart.
+               if (
+                 steering === undefined ||

@@ -121,6 +121,23 @@ class AcpRestartTests(unittest.TestCase):
         replies = [json.loads(line) for line in self.output.getvalue().splitlines()]
         self.assertEqual(replies[-1], {'jsonrpc': '2.0', 'id': 12, 'result': {'stopReason': 'end_turn'}})
 
+    def test_handoff_preserves_cancelled_turn_and_queued_steer(self):
+        session, _, root = self.session()
+        session.turn = acp.Turn(2, 'Original', cancelled=True, cancellation_reported=True)
+        session.next_turn = acp.Turn(3, 'Steer', started=False)
+        root.pending_responses.append(PendingResponse('completed output', 'summary'))
+        self.server.jobs.put(('cancel', session.session_id))
+        self.server.jobs.put(('prompt', session.session_id))
+        self.server.restore_snapshot(pickle.loads(pickle.dumps(self.server.restart_snapshot())))
+        restored = self.server.sessions[session.session_id]
+        self.assertEqual(restored.turn, session.turn)
+        self.assertEqual(restored.next_turn, session.next_turn)
+        self.assertEqual(restored.restart_webs[0].pending_responses[0].result, 'completed output')
+        self.assertEqual(self.server.jobs.get_nowait(), ('cancel', session.session_id))
+        self.assertEqual(self.server.jobs.get_nowait(), ('prompt', session.session_id))
+        restored.cancel(None)
+        self.assertEqual(self.output.getvalue(), '')
+
     def test_exec_failure_keeps_the_connection_and_restores_worker(self):
         session, _, _ = self.session()
         session.turn = acp.Turn(8, 'Continue')

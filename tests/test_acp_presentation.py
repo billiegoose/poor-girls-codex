@@ -406,6 +406,60 @@ class AcpStreamingTests(unittest.TestCase):
                          'Checking now.\n\nTool completed.\n\nFinal answer.')
         self.assertNotIn(request, self.session.turn.streamed_markdown)
 
+    def test_validated_batches_preserve_prose_when_tool_result_is_collapsed(self):
+        parser = ChatGPTWeb()
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.valid_request_from_snapshot.side_effect = parser.valid_request_from_snapshot
+        interface.latest_user_matches_submission.return_value = False
+        self.session.ensure_watcher(interface)
+        watcher = self.session.watcher
+        web = self.session.web
+        requests = [{'session': self.session.routing_id, 'tool': 'status', 'id': key}
+                    for key in ('inspect', 'verify')]
+        code = [json.dumps(request) for request in requests]
+        first = [self.block('<p>Checking.</p>'),
+                 self.block(f'<pre><code class="language-json">{code[0]}</code></pre>')]
+        second = [self.block('<div><p><strong>Found it.</strong></p>'
+                             f'<pre><code class="language-json">{code[1]}</code></pre>'
+                             '<p>Timing comes next.</p></div>')]
+        records = {'first': first, 'second': second}
+        interface.final_assistant_blocks.side_effect = (
+            lambda _, message_id: {'id': message_id, 'blocks': records[message_id]}
+        )
+        interface.latest_user_message.return_value = ('u1', 'Resume')
+        interface.observed_assistant_changes.return_value = [
+            {'id': 'first', 'userId': 'u1', 'blocks': first},
+        ]
+        self.session.observe_stream(interface)
+        with mock.patch.object(acp.pgc, 'execute_web_session_request', return_value={
+            'ok': True, 'status': 'ready',
+        }) as executor:
+            interface.latest_assistant_snapshot.return_value = AssistantSnapshot('first', (code[0],))
+            self.assertFalse(watcher.scan_session(web, 1.0))
+            self.assertTrue(watcher.scan_session(web, 2.0))
+            first.append(self.block('<p>The objective stands.</p>'))
+            self.assertTrue(watcher.deliver_session(web, 2.0))
+
+            interface.latest_user_message.return_value = ('collapsed-result', '… Show more')
+            self.session.observe_stream(interface)
+            self.assertEqual(self.session.turn.user_id, 'u1')
+            interface.observed_assistant_changes.assert_called_once()
+            interface.latest_assistant_snapshot.return_value = AssistantSnapshot('second', (code[1],))
+            self.assertFalse(watcher.scan_session(web, 3.0))
+            self.assertTrue(watcher.scan_session(web, 4.0))
+            self.assertTrue(watcher.deliver_session(web, 4.0))
+            self.assertFalse(watcher.scan_session(web, 5.0))
+            self.assertEqual(executor.call_count, 2)
+
+        updates = self.updates()
+        self.assertEqual([u['sessionUpdate'] for u in updates], [
+            'agent_message_chunk', 'tool_call', 'tool_call_update', 'agent_message_chunk',
+            'agent_message_chunk', 'tool_call', 'tool_call_update', 'agent_message_chunk',
+        ])
+        self.assertEqual(self.session.turn.streamed_markdown,
+                         'Checking.\n\nThe objective stands.\n\n**Found it.**\n\nTiming comes next.')
+        self.assertEqual(self.session.turn.finished_stream_message_ids, {'first', 'second'})
+
     def test_json_tool_request_does_not_escape_when_first_block(self):
         code = self.block('<pre><code class="language-json">' +
                           '{"session":"abc","calls":[{"tool":"run"}]}' +

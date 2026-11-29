@@ -4429,6 +4429,26 @@ class ChatGPTWebTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'session fetch failed with HTTP 401'):
             interface.fetch_conversation_payload('abc')
 
+    def test_fetch_conversation_payload_hides_credentials_in_request_errors(self) -> None:
+        import traceback
+
+        interface = web.ChatGPTWeb()
+        context = mock.Mock()
+        interface._browser = mock.Mock(contexts=[context])
+        session_response = mock.Mock(ok=True)
+        session_response.json.return_value = {'accessToken': 'fake-bearer-token'}
+        timeout = TimeoutError('Authorization: fake-bearer-token\nCookie: fake-session-cookie')
+        for resource, responses in (
+            ('session', [timeout]), ('conversation', [session_response, timeout]),
+        ):
+            with self.subTest(resource=resource):
+                context.request.get.side_effect = responses
+                with self.assertRaisesRegex(RuntimeError, f'{resource} request failed') as raised:
+                    interface.fetch_conversation_payload('abc')
+                traceback_text = ''.join(traceback.format_exception(raised.exception))
+                self.assertNotIn('fake-bearer-token', traceback_text)
+                self.assertNotIn('fake-session-cookie', traceback_text)
+
     def test_export_conversation_writes_compact_jsonl_without_opening_page(self) -> None:
         import json
         import tempfile

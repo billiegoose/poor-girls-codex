@@ -7,6 +7,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,7 +16,7 @@ from unittest import mock
 import acp_server as acp
 from acp_session_store import AcpSessionStore
 from chatgpt_web import (
-    AssistantSnapshot, ChatGPTWeb, ImageAttachment, TerminalExpectation, WebSession,
+    AssistantSnapshot, ChatGPTWeb, ImageAttachment, PendingResponse, TerminalExpectation, WebSession,
     WebSessionWatcher,
 )
 
@@ -350,6 +352,395 @@ class AcpServerTests(unittest.TestCase):
         session.cancel(None)
         session.complete('Late response')
         self.assertEqual(self.messages()[-1]['result'], {'stopReason': 'cancelled'})
+        self.assertFalse(any(m.get('method') == 'session/update' for m in self.messages()))
+
+    def send_prompt(self, session_id, request_id, text):
+        self.server.handle({'jsonrpc': '2.0', 'id': request_id, 'method': 'session/prompt',
+                            'params': {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': text}]}})
+
+    def send_cancel(self, session_id):
+        self.server.handle({'jsonrpc': '2.0', 'method': 'session/cancel',
+                            'params': {'sessionId': session_id}})
+
+    def test_steering_acknowledges_while_worker_is_blocked_then_preserves_results(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        interface = mock.Mock()
+        interface.is_generating.return_value = False
+        interface.latest_user_message.return_value = ('original-user', 'Original')
+        interface.observed_assistant_changes.return_value = []
+        interface.latest_assistant_snapshot.return_value = None
+        interface.stop_button.return_value.count.return_value = 0
+        root = self.fake_web('steer-chat')
+        interface.create_root_conversation.return_value = root
+        self.server.interface_factory = mock.Mock(return_value=interface)
+        entered = threading.Event()
+        release = threading.Event()
+        replacement_submitted = threading.Event()
+        calls = []
+        request = {'session': session.routing_id, 'calls': [
+            {'tool': 'status', 'id': 'running'}, {'tool': 'status', 'id': 'must-not-run'},
+        ]}
+
+        def execute(call, index):
+            calls.append(call['id'])
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test worker was not released')
+            return {'id': call['id'], 'tool': call['tool'], 'ok': True, 'status': 'completed result'}
+
+        def submit(web, text, **kwargs):
+            self.assertIs(web, root)
+            self.assertIn('completed result', text)
+            self.assertIn('skipped because ACP turn was cancelled', text)
+            self.assertIn('New instruction', text)
+            interface.latest_user_message.return_value = ('replacement-user', text)
+            replacement_submitted.set()
+
+        class BlockingWatcher(WebSessionWatcher):
+            def step(watcher):
+                if session.turn.request_id == 2:
+                    result = session.tool_request(request, tool_executor=execute)
+                    root.pending_responses.append(PendingResponse(json.dumps(result), 'summary'))
+                elif replacement_submitted.is_set():
+                    session.complete('Replacement completed')
+                return True
+
+        interface.submit.side_effect = submit
+        try:
+            with mock.patch.object(acp, 'WebSessionWatcher', BlockingWatcher):
+                self.send_prompt(session_id, 2, 'Original')
+                self.assertTrue(entered.wait(3), 'tool never entered')
+                self.send_cancel(session_id)
+                self.assertEqual(self.messages()[-1], {
+                    'jsonrpc': '2.0', 'id': 2, 'result': {'stopReason': 'cancelled'},
+                })
+                # The worker is still blocked. No browser or tool calls run on the reader.
+                self.send_cancel(session_id)
+                self.send_prompt(session_id, 3, 'New instruction')
+                self.assertEqual(session.next_turn.request_id, 3)
+                self.assertFalse(replacement_submitted.is_set())
+                self.assertTrue(self.server.worker.is_alive())
+                release.set()
+                self.assertTrue(replacement_submitted.wait(3))
+                deadline = time.monotonic() + 3
+                while not any(m.get('id') == 3 for m in self.messages()) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                messages = self.messages()
+                self.assertEqual([m['id'] for m in messages if m.get('id') in (2, 3)], [2, 3])
+                self.assertEqual(messages[-1]['result'], {'stopReason': 'end_turn'})
+                cancelled_at = next(i for i,m in enumerate(messages) if m.get('id') == 2)
+                updates = [m['params']['update'] for m in messages[cancelled_at+1:] if m.get('method') == 'session/update']
+                self.assertEqual([u['sessionUpdate'] for u in updates], ['agent_message_chunk'])
+                self.assertEqual(updates[0]['content']['text'], 'Replacement completed')
+                self.assertEqual(calls, ['running'])
+                self.assertEqual(root.pending_responses, [])
+                self.assertEqual(interface.create_root_conversation.call_count, 1)
+                self.assertEqual(interface.submit.call_count, 1)
+        finally:
+            release.set()
+            self.server.stopping.set()
+            if self.server.worker is not None:
+                self.server.worker.join(5)
+
+    def test_additive_steering_keeps_original_turn_and_all_tool_calls(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        root = self.fake_web('steer-chat')
+        session.web = root
+        turn = acp.Turn(2, 'Original', user_id='original-user')
+        session.turn = turn
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.is_generating.return_value = False
+        interface.latest_user_message.return_value = ('original-user', 'Original')
+        session.ensure_watcher(interface)
+        session.watcher.bind_routing_session(root, session.routing_id)
+        entered, release = threading.Event(), threading.Event()
+        results, calls = [], []
+        request = {'session': session.routing_id, 'calls': [
+            {'tool': 'status', 'id': 'first'}, {'tool': 'status', 'id': 'second'},
+        ]}
+
+        def execute(call, index):
+            calls.append(call['id'])
+            if index == 0:
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('test timed out')
+            return {'tool': call['tool'], 'id': call['id'], 'ok': True}
+
+        worker = threading.Thread(target=lambda: results.append(session.tool_request(request, tool_executor=execute)))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            for request_id, text in [(3, 'Also test timing'), (4, 'And preserve the old design')]:
+                self.server.handle({'jsonrpc': '2.0', 'id': request_id, 'method': '_pgc/steer',
+                                    'params': {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': text}]}})
+                self.assertEqual(self.messages()[-1]['result'], {'status': 'queued'})
+            self.assertIs(session.turn, turn)
+            self.assertFalse(turn.cancelled)
+            self.assertEqual(len(turn.steering), 2)
+            self.assertEqual(calls, ['first'])
+            session.finish_turn(turn)
+            self.assertIs(session.turn, turn)
+        finally:
+            release.set()
+            worker.join(5)
+        self.assertEqual(calls, ['first', 'second'])
+        self.assertEqual(len(results), 1)
+        root.pending_responses.append(PendingResponse(json.dumps(results[0]), 'summary'))
+        self.assertTrue(session.watcher.deliver_session(root, time.monotonic()))
+        submitted = interface.submit.call_args.args[1]
+        self.assertIn('first', submitted)
+        self.assertIn('second', submitted)
+        self.assertLess(submitted.index('second'), submitted.index('Also test timing'))
+        self.assertLess(submitted.index('Also test timing'), submitted.index('And preserve the old design'))
+        self.assertEqual(turn.steering, [])
+        self.assertIs(session.turn, turn)
+        interface.stop_button.assert_not_called()
+        self.assertFalse(any(m.get('id') == 2 for m in self.messages()))
+        updates = [m['params']['update'] for m in self.messages() if m.get('method') == 'session/update']
+        self.assertEqual([u['status'] for u in updates], ['in_progress', 'in_progress', 'completed', 'completed'])
+
+    def test_additive_steer_waits_for_assistant_and_settling_tool(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        session.web = self.fake_web('chat')
+        session.turn = acp.Turn(2, 'Original')
+        interface = mock.Mock(spec=ChatGPTWeb)
+        session.ensure_watcher(interface)
+        root = session.web
+        session.watcher.bind_routing_session(root, session.routing_id)
+        self.assertTrue(session.queue_steering('Extra instruction', ()))
+        interface.is_generating.return_value = True
+        self.assertFalse(session.watcher.deliver_session(root, 1))
+        interface.is_generating.return_value = False
+        root.settling_fingerprint = 'unclaimed-tool'
+        self.assertFalse(session.watcher.deliver_session(root, 2))
+        interface.submit.assert_not_called()
+        self.assertEqual(len(session.turn.steering), 1)
+        root.settling_fingerprint = None
+        interface.latest_user_message.return_value = ('original', 'Original')
+        interface.latest_message_is_assistant.return_value = True
+        interface.latest_assistant_snapshot.return_value = AssistantSnapshot('answer', ('First answer',))
+        interface.valid_request_from_snapshot.return_value = None
+        interface.terminal_response_from_snapshot.return_value = ('First answer', 'answer')
+        self.assertTrue(session.watcher.deliver_session(root, 3))
+        self.assertIn('Extra instruction', interface.submit.call_args.args[1])
+        self.assertFalse(session.turn.cancelled)
+
+    def test_async_steering_reaches_chatgpt_before_original_tool_finishes(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        self.server.worker = threading.current_thread()
+        self.addCleanup(self.server.tool_executor.shutdown, wait=True)
+        root = self.fake_web('async-chat')
+        session.web = root
+        turn = acp.Turn(2, 'Original', user_id='original-user')
+        session.turn = turn
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.is_generating.return_value = False
+        interface.latest_user_message.return_value = ('original-user', 'Original')
+        interface.latest_message_is_assistant.return_value = True
+        interface.final_assistant_blocks.return_value = None
+        session.ensure_watcher(interface)
+        watcher = session.watcher
+        watcher.sessions[root.conversation_id] = root
+        watcher.bind_routing_session(root, session.routing_id)
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def local(cwd, call, index):
+            self.assertEqual(cwd, session.cwd)
+            calls.append(call['id'])
+            if call['id'] == 'first':
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('test timed out')
+            return {'ok': True, 'tool': call['tool'], 'id': call['id']}
+        def request(key):
+            return {'session': session.routing_id, 'tool': 'status', 'id': key}
+        def show_request(key):
+            value = request(key)
+            snapshot = AssistantSnapshot(key + '-answer', (json.dumps(value),))
+            interface.latest_assistant_snapshot.return_value = snapshot
+            interface.valid_request_from_snapshot.return_value = (json.dumps(value), value, key + '-fingerprint')
+            return snapshot
+        with mock.patch.object(self.server, 'execute_local', side_effect=local):
+            try:
+                show_request('first')
+                self.assertFalse(watcher.scan_session(root, 1.0))
+                self.assertTrue(watcher.scan_session(root, 2.0))
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(session.has_outstanding_tools())
+                self.server.handle({'jsonrpc': '2.0', 'id': 3, 'method': '_pgc/steer',
+                                    'params': {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': 'Please also check timing'}]}})
+                self.assertEqual(self.messages()[-1]['result'], {'status': 'queued'})
+                self.assertTrue(watcher.deliver_session(root, 3.0))
+                self.assertIn('Please also check timing', interface.submit.call_args.args[1])
+                self.assertEqual(calls, ['first'])
+                self.assertFalse(release.is_set())
+                self.assertTrue(turn.awaiting_assistant)
+                # The stale tool request must not execute twice.
+                self.assertFalse(watcher.scan_session(root, 4.0))
+                interface.latest_user_message.return_value = ('steer-user', 'Please also check timing')
+                show_request('second')
+                self.assertFalse(watcher.scan_session(root, 5.0))
+                self.assertTrue(watcher.scan_session(root, 6.0))
+                self.assertEqual(len(session.async_batches), 2)
+                self.assertEqual(calls, ['first'])  # serialized workspace work
+                session.finish_turn(turn)
+                self.assertIs(session.turn, turn)
+                self.assertFalse(any(m.get('id') == 2 for m in self.messages()))
+                self.assertFalse(self.server.restart_ready())
+                release.set()
+                for batch in list(session.async_batches):
+                    batch[-1].result(timeout=3)
+                interface.is_generating.return_value = True
+                session.drain_tool_results()
+                self.assertEqual(calls, ['first', 'second'])
+                self.assertFalse(session.has_outstanding_tools())
+                self.assertEqual(len(root.pending_responses), 2)
+                self.assertFalse(watcher.deliver_session(root, 7.0))
+                self.assertEqual(interface.submit.call_count, 1)
+                interface.is_generating.return_value = False
+                self.assertTrue(watcher.deliver_session(root, 8.0))
+                submitted = interface.submit.call_args.args[1]
+                self.assertIn('first', submitted)
+                self.assertIn('second', submitted)
+                self.assertIs(session.turn, turn)
+                interface.stop_button.assert_not_called()
+            finally:
+                release.set()
+
+    def test_manual_browser_steering_while_tool_is_running(self):
+        session = self.server.sessions[self.new_session()]
+        self.server.worker = threading.current_thread()
+        self.addCleanup(self.server.tool_executor.shutdown, wait=True)
+        root = self.fake_web('manual-chat')
+        session.web = root
+        turn = acp.Turn(2, 'Original', user_id='original-user')
+        session.turn = turn
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.latest_user_message.return_value = ('original-user', 'Original')
+        interface.latest_message_is_assistant.return_value = True
+        interface.latest_user_matches_submission.return_value = False
+        interface.is_generating.return_value = False
+        interface.composer_text.return_value = ''
+        interface.final_assistant_blocks.return_value = None
+        session.ensure_watcher(interface)
+        watcher = session.watcher
+        watcher.sessions[root.conversation_id] = root
+        watcher.bind_routing_session(root, session.routing_id)
+        entered, release = threading.Event(), threading.Event()
+        request = {'session': session.routing_id, 'tool': 'status', 'id': 'original-tool'}
+        def local(cwd, call, index):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test timed out')
+            return {'ok': True, 'tool': call['tool'], 'id': call['id']}
+        with mock.patch.object(self.server, 'execute_local', side_effect=local):
+            try:
+                self.assertTrue(session.defer_tool_request(interface, root, None, request, [], {}))
+                self.assertTrue(entered.wait(2))
+                interface.latest_user_message.return_value = ('human-user', 'One more idea')
+                interface.is_generating.return_value = True
+                interface.observed_assistant_changes.return_value = [
+                    {'id': 'steer-answer', 'userId': 'human-user', 'blocks': [
+                        {'html': '<p>I can check that.</p>'}, {'html': '<p>Next steps.</p>'},
+                    ]},
+                ]
+                session.observe_stream(interface)
+                self.assertEqual(turn.user_id, 'human-user')
+                self.assertIn('I can check that.', turn.streamed_markdown)
+                self.assertFalse(release.is_set())
+                session.finish_turn(turn)
+                self.assertIs(session.turn, turn)
+                release.set()
+                session.async_batches[0][-1].result(timeout=3)
+                session.drain_tool_results()
+                self.assertFalse(watcher.deliver_session(root, 1))
+                interface.is_generating.return_value = False
+                interface.composer_text.return_value = 'I am typing another message'
+                self.assertFalse(watcher.deliver_session(root, 2))
+                interface.submit.assert_not_called()
+                interface.composer_text.return_value = ''
+                self.assertTrue(watcher.deliver_session(root, 3))
+                self.assertIn('original-tool', interface.submit.call_args.args[1])
+                self.assertIs(session.turn, turn)
+            finally:
+                release.set()
+
+    def test_async_local_tools_keep_separate_working_directories(self):
+        original = os.getcwd()
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            Path(first, 'marker.txt').write_text('one')
+            Path(second, 'marker.txt').write_text('two')
+            for cwd, expected in [(first, 'one'), (second, 'two')]:
+                result = self.server.execute_local(cwd, {'tool': 'read', 'path': 'marker.txt', 'numbered': False}, 0)
+                self.assertTrue(result['ok'], result)
+                self.assertIn(expected, result['content'])
+                self.assertEqual(os.getcwd(), original)
+
+    def test_steer_without_active_turn_is_rejected(self):
+        session_id = self.new_session()
+        self.server.handle({'jsonrpc': '2.0', 'id': 3, 'method': '_pgc/steer',
+                            'params': {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': 'Extra'}]}})
+        self.assertEqual(self.messages()[-1]['error']['code'], -32000)
+
+    def test_repeated_steering_cancels_queued_replacement_without_duplicate_response(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        with mock.patch.object(self.server, 'ensure_worker'):
+            self.send_prompt(session_id, 2, 'Original')
+            self.send_cancel(session_id)
+            self.send_prompt(session_id, 3, 'First steer')
+            self.send_cancel(session_id)
+            self.send_prompt(session_id, 4, 'Second steer')
+            self.send_prompt(session_id, 5, 'Uncancelled concurrent prompt')
+        self.assertEqual(session.turn.request_id, 2)
+        self.assertEqual(session.next_turn.request_id, 4)
+        session.cancel(None)
+        session.cancel(None)
+        replies = {m['id']: m for m in self.messages() if m.get('id') in (2, 3, 4, 5)}
+        self.assertEqual(replies[2]['result'], {'stopReason': 'cancelled'})
+        self.assertEqual(replies[3]['result'], {'stopReason': 'cancelled'})
+        self.assertNotIn(4, replies)
+        self.assertEqual(replies[5]['error']['code'], -32000)
+        self.assertEqual(sum(m.get('id') == 2 for m in self.messages()), 1)
+        self.assertEqual(sum(m.get('id') == 3 for m in self.messages()), 1)
+
+    def test_replacement_does_not_scan_old_assistant_while_new_turn_is_mounting(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        session.web = self.fake_web('chat')
+        interface = mock.Mock(spec=ChatGPTWeb)
+        session.ensure_watcher(interface)
+        session.watcher.bind_routing_session(session.web, session.routing_id)
+        session.turn = acp.Turn(3, 'Steer', previous_user_id='old-user', awaiting_assistant=True)
+        interface.latest_user_message.return_value = ('old-user', 'Original')
+        interface.latest_message_is_assistant.return_value = True
+        self.assertFalse(session.watcher.scan_session(session.web, 1.0))
+        interface.latest_assistant_snapshot.assert_not_called()
+        interface.latest_user_message.return_value = ('new-user', 'Steer')
+        interface.latest_message_is_assistant.return_value = False
+        self.assertFalse(session.watcher.scan_session(session.web, 2.0))
+        interface.latest_assistant_snapshot.assert_not_called()
+        interface.latest_message_is_assistant.return_value = True
+        self.assertTrue(session.root_scan_allowed(interface, session.web))
+        self.assertFalse(session.turn.awaiting_assistant)
+
+    def test_cancellation_wins_race_with_terminal_response(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        turn = acp.Turn(2, 'Original')
+        session.turn = turn
+        self.send_cancel(session_id)
+        session.finish_turn(turn)
+        session.turn_update(turn, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Late'}})
+        session.cancel(None)
+        self.assertEqual([m for m in self.messages() if m.get('id') == 2], [
+            {'jsonrpc': '2.0', 'id': 2, 'result': {'stopReason': 'cancelled'}},
+        ])
         self.assertFalse(any(m.get('method') == 'session/update' for m in self.messages()))
 
     def test_tool_activity_emits_matching_call_and_completion(self):
