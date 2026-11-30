@@ -31,7 +31,7 @@ from acp_tool_display import acp_content, display_input, display_name, display_o
 from chatgpt_web import (
     ChatGPTWeb, DEFAULT_CDP_URL, DEFAULT_SETTLE_SECONDS, THINKING_EFFORTS,
     IMAGE_MIME_TYPES, MARKDOWN_CODE_FENCE, MAX_IMAGE_BYTES, MAX_IMAGE_BATCH_BYTES,
-    AssistantSnapshot, ImageAttachment,
+    AssistantSnapshot, ChatGPTPageError, ImageAttachment,
     WebSession, WebSessionWatcher, image_attachment_from_bytes, raw_assistant_markdown,
 )
 
@@ -40,6 +40,28 @@ _PULL_REQUEST_LINKING_OPEN = {'<pull_request_linking>', r'\<pull_request_linking
 _PULL_REQUEST_LINKING_CLOSE = {'</pull_request_linking>', r'\</pull_request_linking>'}
 _TRANSCRIPT_CHECK_INTERVAL = 15.0
 _TRANSCRIPT_REQUEST_TIMEOUT_MS = 5_000
+_GROK_COMPAT_MODEL_ID = 'pgc-chatgpt'
+
+
+def grok_compat_models(effort: str = 'high') -> dict[str, Any]:
+    # The T3 Grok adapter discovers models from ACP v1 model state. Advertise
+    # only the actual PGC backend; never suggest that we execute Grok inference.
+    return {
+        'currentModelId': _GROK_COMPAT_MODEL_ID,
+        'availableModels': [{
+            'modelId': _GROK_COMPAT_MODEL_ID,
+            'name': "ChatGPT via Poor Girl's Codex",
+            'description': 'Uses the existing ChatGPT browser session, not xAI.',
+            '_meta': {
+                'supportsReasoningEffort': True,
+                'reasoningEffort': effort,
+                'reasoningEfforts': [
+                    {'value': value, 'label': label, 'isDefault': value == 'high'}
+                    for value, label in THINKING_EFFORTS.items()
+                ],
+            },
+        }],
+    }
 
 
 def strip_pull_request_linking(prompt: str) -> str:
@@ -91,6 +113,7 @@ class Turn:
     awaiting_assistant: bool = False
     cancellation_reported: bool = False
     steering: list[tuple[str, tuple[ImageAttachment, ...]]] = field(default_factory=list)
+    steering_request_ids: set[int | str] = field(default_factory=set)
 
 
 class AcpSession:
@@ -315,7 +338,7 @@ class AcpSession:
             if turn is None or turn.cancelled or web is not self.web or not turn.steering:
                 return False
             for prompt, images in turn.steering:
-                text = '[Additional user message]\n' + prompt
+                text = prompt
                 web.pending_responses.append(PendingResponse(text, text, images=images, is_steering=True))
             turn.steering.clear()
             turn.completion_candidate = None
@@ -1149,7 +1172,11 @@ class AcpServer:
         self, *, writer: TextIO, cdp_url: str = DEFAULT_CDP_URL,
         interface_factory: Callable[[str], ChatGPTWeb] = ChatGPTWeb,
         session_store: AcpSessionStore | None = None,
+        grok_compat: str | None = None,
     ) -> None:
+        if grok_compat not in (None, 'probe', 'full-access'):
+            raise ValueError('Unknown PGC compatibility mode')
+        self.grok_compat = grok_compat
         self.writer = writer
         self.cdp_url = cdp_url
         self.interface_factory = interface_factory
@@ -1366,13 +1393,22 @@ class AcpServer:
                         'sessionCapabilities': {'close': {}, 'resume': {}},
                         'promptCapabilities': {'image': True},
                     },
-                    'agentInfo': {'name': 'poor-girls-codex', 'title': "Poor Girl's Codex", 'version': '0.1.0'},
+                    'agentInfo': {'name': 'poor-girls-codex', 'title': "Poor Girl's Codex", 'version': '1.0.13' if self.grok_compat else '0.1.0'},
                     'authMethods': [],
-                    '_meta': {'pgc/steering': {'method': '_pgc/steer', 'interruptsTools': False}},
+                    '_meta': {
+                        'pgc/steering': {'method': '_pgc/steer', 'interruptsTools': False},
+                        **({'modelState': grok_compat_models()} if self.grok_compat else {}),
+                    },
                 })
                 return
             if not self.initialized:
                 self.error(request_id if is_request else None, -32600, 'Initialize first')
+                return
+            if self.grok_compat == 'probe':
+                # The bare agent/stdio command is for metadata discovery only.
+                # Never launch tools under a mode that implies approval gates.
+                if is_request:
+                    self.error(request_id, -32000, 'PGC requires T3 Full access mode for sessions')
                 return
             if method == 'session/new':
                 if not is_request:
@@ -1386,7 +1422,10 @@ class AcpServer:
                 session = AcpSession(self, session_id, str(Path(cwd).resolve()))
                 self.persist_session(session)
                 self.sessions[session_id] = session
-                self.respond(request_id, {'sessionId': session_id, 'configOptions': session.config_options()})
+                self.respond(request_id, {
+                    'sessionId': session_id, 'configOptions': session.config_options(),
+                    **({'models': grok_compat_models(session.thinking_effort)} if self.grok_compat else {}),
+                })
                 return
             if method == 'session/resume':
                 if not is_request:
@@ -1419,7 +1458,31 @@ class AcpServer:
                     self.sessions[session_id] = session
                 if session.cwd != resolved_cwd or session.closing:
                     raise ValueError('ACP session workspace mismatch or session is closing')
-                self.respond(request_id, {'configOptions': session.config_options()})
+                self.respond(request_id, {
+                    'configOptions': session.config_options(),
+                    **({'models': grok_compat_models(session.thinking_effort)} if self.grok_compat else {}),
+                })
+                return
+            if method in ('session/set_model', 'session/unstable_set_model') and self.grok_compat:
+                if not is_request:
+                    return
+                session = self.get_session(params)
+                if session.closing:
+                    self.error(request_id, -32000, 'This session is closing')
+                    return
+                if params.get('modelId') != _GROK_COMPAT_MODEL_ID:
+                    raise ValueError('PGC supports only its existing ChatGPT browser backend')
+                meta = params.get('_meta', {})
+                if not isinstance(meta, dict):
+                    raise ValueError('_meta must be an object')
+                effort = meta.get('reasoningEffort')
+                if effort is not None:
+                    if not isinstance(effort, str) or effort not in THINKING_EFFORTS:
+                        raise ValueError('Thinking Effort must be instant, medium, or high')
+                    with self.state_lock:
+                        session.thinking_effort = effort
+                        self.persist_session(session)
+                self.respond(request_id, {})
                 return
             if method == 'session/set_config_option':
                 if not is_request:
@@ -1458,16 +1521,39 @@ class AcpServer:
                     self.jobs.put(('prompt', session.session_id))
                 self.ensure_worker()
                 return
-            if method == '_pgc/steer':
+            if method in ('_pgc/steer', '_x.ai/interject'):
                 if not is_request:
                     return
                 session = self.get_session(params)
-                prompt, images = self.prompt_content(params.get('prompt'))
+                if method == '_x.ai/interject':
+                    # Existing T3 Grok native steering: text plus optional ACP
+                    # content blocks. Feed the same additive queue as PGC ACP.
+                    text = params.get('text')
+                    content = params.get('content', [])
+                    if not isinstance(text, str) or not isinstance(content, list):
+                        raise ValueError('interject requires text and optional content array')
+                    blocks = ([{'type': 'text', 'text': text}] if text else []) + content
+                else:
+                    blocks = params.get('prompt')
+                prompt, images = self.prompt_content(blocks)
+                # T3's Grok adapter validates the decoded RPC result against
+                # {result: {status: 'queued'}}. A bare status is treated as a
+                # failure and retried with fresh request IDs, duplicating input.
+                acknowledgment = {'status': 'queued'}
+                if method == '_x.ai/interject':
+                    acknowledgment = {'result': acknowledgment}
                 with self.state_lock:
-                    if not session.queue_steering(prompt, images):
+                    turn = session.turn
+                    if (turn is not None and not turn.cancelled
+                            and request_id in turn.steering_request_ids):
+                        # A retransmitted RPC is not another user instruction.
+                        self.respond(request_id, acknowledgment)
+                    elif not session.queue_steering(prompt, images):
                         self.error(request_id, -32000, 'No active ACP turn to steer')
                     else:
-                        self.respond(request_id, {'status': 'queued'})
+                        turn.steering_request_ids.add(request_id)
+                        print(f'  [acp] accepted steering request {request_id!r} via {method}', file=sys.stderr)
+                        self.respond(request_id, acknowledgment)
                 return
             if method == 'session/cancel':
                 session = self.get_session(params)
@@ -1633,7 +1719,8 @@ class AcpServer:
                                 ):
                                     session.cancel(interface)
                                 elif session.turn is not None:
-                                    session.finish_turn(turn, error=f'ChatGPT browser: {exc}')
+                                    message = str(exc) if isinstance(exc, ChatGPTPageError) else f'ChatGPT browser: {exc}'
+                                    session.finish_turn(turn, error=message)
                 if interface is None:
                     continue
                 for session in list(self.sessions.values()):
@@ -1660,6 +1747,12 @@ class AcpServer:
                                     ]
                                 session.finish_turn(session.turn, error=f'ChatGPT browser recovery: {exc}')
                             continue
+                        # An explicit page-load failure is not a transient
+                        # Playwright error. Stop scanning the blocked root, but
+                        # allow already dispatched tools to finish and retain
+                        # their results for a subsequent prompt.
+                        if session.web is not None:
+                            interface.raise_for_page_error(session.web.page)
                         session.sync_thinking_effort()
                         if session.recover_completion(interface):
                             continue
@@ -1670,6 +1763,14 @@ class AcpServer:
                             if not session.watcher_aborted():
                                 session.check_completion(interface)
                         self.in_workspace(session, step)
+                    except ChatGPTPageError as exc:
+                        if not session.has_outstanding_tools() and session.turn is not None:
+                            if session.web is not None:
+                                session.web.pending_responses = [
+                                    response for response in session.web.pending_responses
+                                    if not response.is_steering
+                                ]
+                            session.finish_turn(session.turn, error=str(exc))
                     except Exception as exc:
                         self.invalidate_closed_root(session, exc)
                         print(f'  [acp:{session.session_id}] watcher error: {exc}', file=sys.stderr)
@@ -1754,7 +1855,8 @@ def serve_stdio(*, cdp_url: str = DEFAULT_CDP_URL) -> None:
 
     signal.signal(signal.SIGTERM, stop_on_sigterm)
     try:
-        server = AcpServer(writer=wire, cdp_url=cdp_url)
+        server = AcpServer(writer=wire, cdp_url=cdp_url,
+                           grok_compat=os.environ.get('PGC_GROK_COMPAT'))
         restart_fd = os.environ.pop('PGC_ACP_RESTART_FD', None)
         if restart_fd is not None:
             with os.fdopen(int(restart_fd), 'rb') as handoff:

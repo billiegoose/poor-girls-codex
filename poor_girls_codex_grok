@@ -1,0 +1,21 @@
+#!/bin/sh
+# Experimental adapter for T3's built-in Grok provider. No xAI inference.
+set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "$*" in
+    --version)
+        printf '%s\n' "Poor Girl's Codex 1.0.13 (Grok protocol compatibility)" ;;
+    models)
+        printf '%s\n' 'ChatGPT browser backend; authentication is managed in Chrome.' '- pgc-chatgpt (default)' ;;
+    'inspect --json')
+        printf '%s\n' '{"skills":[]}' ;;
+    'agent stdio')
+        export PGC_GROK_COMPAT=probe
+        exec "$SCRIPT_DIR/poor_girls_codex" acp ;;
+    'agent --always-approve stdio')
+        export PGC_GROK_COMPAT=full-access
+        exec "$SCRIPT_DIR/poor_girls_codex" acp ;;
+    *)
+        printf '%s\n' 'PGC Grok compatibility requires Full access; supervised/auto modes are unsupported.' >&2
+        exit 2 ;;
+esac

@@ -60,6 +60,65 @@ class AcpServerTests(unittest.TestCase):
         self.assertEqual(self.server.sessions[session_id].cwd, str(Path(self.directory.name).resolve()))
         self.assertIsNone(self.server.worker)
 
+    def test_grok_compat_model_discovery_and_effort(self):
+        self.server.grok_compat = 'full-access'
+        session_id = self.new_session()
+        initial, created = self.messages()[:2]
+        models = initial['result']['_meta']['modelState']
+        self.assertEqual(models, created['result']['models'])
+        self.assertEqual(models['currentModelId'], 'pgc-chatgpt')
+        model = models['availableModels'][0]
+        self.assertEqual([item['value'] for item in model['_meta']['reasoningEfforts']], ['instant', 'medium', 'high'])
+        self.assertEqual(initial['result']['agentInfo']['name'], 'poor-girls-codex')
+        self.assertEqual(initial['result']['authMethods'], [])
+        self.server.handle({'jsonrpc': '2.0', 'id': 2, 'method': 'session/unstable_set_model', 'params': {
+            'sessionId': session_id, 'modelId': 'pgc-chatgpt', '_meta': {'reasoningEffort': 'medium'},
+        }})
+        self.assertEqual(self.messages()[-1]['result'], {})
+        self.assertEqual(self.server.sessions[session_id].thinking_effort, 'medium')
+        self.server.handle({'jsonrpc': '2.0', 'id': 3, 'method': 'session/set_model', 'params': {
+            'sessionId': session_id, 'modelId': 'grok-fake',
+        }})
+        self.assertIn('error', self.messages()[-1])
+        self.assertIsNone(self.server.worker)
+
+    def test_grok_interjection_acknowledgment_stops_t3_retry_loop(self):
+        session = self.server.sessions[self.new_session()]
+        turn = acp.Turn(2, 'Original')
+        session.turn = turn
+        # Model the installed T3 Grok adapter: unwrap the JSON-RPC envelope,
+        # check result.result.status, and retry with a fresh ID on failure.
+        # The old acknowledgment would enqueue five copies of this message.
+        def send_logical_message(first_id):
+            for request_id in range(first_id, first_id + 5):
+                self.server.handle({'jsonrpc': '2.0', 'id': request_id,
+                                    'method': '_x.ai/interject', 'params': {
+                                        'sessionId': session.session_id, 'text': 'hi',
+                                    }})
+                response = self.messages()[-1]
+                self.assertEqual(response['id'], request_id)
+                self.assertNotIn('error', response)
+                if response['result'].get('result', {}).get('status') == 'queued':
+                    return request_id - first_id + 1
+            return 5
+        self.assertEqual(send_logical_message(3), 1)
+        self.assertEqual(turn.steering, [('hi', ())])
+        # A genuinely new message with identical content is still valid.
+        self.assertEqual(send_logical_message(8), 1)
+        self.assertEqual(turn.steering, [('hi', ()), ('hi', ())])
+        self.assertFalse(turn.cancelled)
+
+    def test_grok_interjection_rejects_invalid_and_idle_requests(self):
+        session_id = self.new_session()
+        for i, params in enumerate([
+            {'text': 'hello'}, {'text': 3}, {'text': 'hello', 'content': {}}, {'text': ''},
+        ], 2):
+            self.server.handle({'jsonrpc': '2.0', 'id': i, 'method': '_x.ai/interject', 'params': {
+                'sessionId': session_id, **params,
+            }})
+            self.assertIn('error', self.messages()[-1])
+        self.assertIsNone(self.server.worker)
+
     def test_advertises_thinking_effort_as_t3_reasoning_control(self):
         self.new_session()
         self.assertEqual(self.messages()[-1]['result']['configOptions'], [{
@@ -311,6 +370,49 @@ class AcpServerTests(unittest.TestCase):
                     self.assertIsNone(self.server.sessions[session_id].turn)
                     self.assertIsNone(self.server.worker)
                     self.assertTrue(self.server.jobs.empty())
+
+    def test_chatgpt_startup_error_is_forwarded_to_client(self):
+        session_id = self.new_session()
+        interface = mock.Mock(spec=ChatGPTWeb)
+        message = 'A temporary limit is preventing this chat from loading. Please try again later.'
+        interface.create_root_conversation.side_effect = acp.ChatGPTPageError(message)
+        self.server.interface_factory = mock.Mock(return_value=interface)
+        self.send_prompt(session_id, 42, 'Start')
+        try:
+            deadline = time.monotonic() + 5
+            while not any(m.get('id') == 42 for m in self.messages()) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            replies = [m for m in self.messages() if m.get('id') == 42]
+            self.assertEqual(replies, [{'jsonrpc': '2.0', 'id': 42, 'error': {
+                'code': -32000, 'message': message,
+            }}])
+            self.assertIsNone(self.server.sessions[session_id].turn)
+        finally:
+            self.server.stopping.set()
+            self.server.worker.join(timeout=5)
+
+    def test_chatgpt_active_turn_page_error_is_forwarded_to_client(self):
+        session_id = self.new_session()
+        interface = mock.Mock(spec=ChatGPTWeb)
+        root = self.fake_web('blocked-chat')
+        interface.create_root_conversation.return_value = root
+        message = 'A temporary limit is preventing this chat from loading. Please try again later.'
+        interface.raise_for_page_error.side_effect = acp.ChatGPTPageError(message)
+        self.server.interface_factory = mock.Mock(return_value=interface)
+        self.send_prompt(session_id, 43, 'Start')
+        try:
+            deadline = time.monotonic() + 5
+            while not any(m.get('id') == 43 for m in self.messages()) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual([m for m in self.messages() if m.get('id') == 43], [
+                {'jsonrpc': '2.0', 'id': 43, 'error': {'code': -32000, 'message': message}},
+            ])
+            self.assertIsNone(self.server.sessions[session_id].turn)
+            interface.raise_for_page_error.assert_called_with(root.page)
+            interface.submit.assert_not_called()
+        finally:
+            self.server.stopping.set()
+            self.server.worker.join(timeout=5)
 
     def test_first_turn_startup_observes_cancel_close_and_shutdown(self):
         session_id = self.new_session()
@@ -575,6 +677,130 @@ class AcpServerTests(unittest.TestCase):
                 self.server.handle({'jsonrpc': '2.0', 'id': 3, 'method': '_pgc/steer',
                                     'params': {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': 'Please also check timing'}]}})
                 self.assertEqual(self.messages()[-1]['result'], {'status': 'queued'})
+                self.assertTrue(watcher.deliver_session(root, 3.0))
+                self.assertIn('Please also check timing', interface.submit.call_args.args[1])
+                self.assertEqual(calls, ['first'])
+                self.assertFalse(release.is_set())
+                self.assertTrue(turn.awaiting_assistant)
+                # The stale tool request must not execute twice.
+                self.assertFalse(watcher.scan_session(root, 4.0))
+                interface.latest_user_message.return_value = ('steer-user', 'Please also check timing')
+                show_request('second')
+                self.assertFalse(watcher.scan_session(root, 5.0))
+                self.assertTrue(watcher.scan_session(root, 6.0))
+                self.assertEqual(len(session.async_batches), 2)
+                self.assertEqual(calls, ['first'])  # serialized workspace work
+                session.finish_turn(turn)
+                self.assertIs(session.turn, turn)
+                self.assertFalse(any(m.get('id') == 2 for m in self.messages()))
+                self.assertFalse(self.server.restart_ready())
+                release.set()
+                for batch in list(session.async_batches):
+                    batch[-1].result(timeout=3)
+                interface.is_generating.return_value = True
+                session.drain_tool_results()
+                self.assertEqual(calls, ['first', 'second'])
+                self.assertFalse(session.has_outstanding_tools())
+                self.assertEqual(len(root.pending_responses), 2)
+                self.assertFalse(watcher.deliver_session(root, 7.0))
+                self.assertEqual(interface.submit.call_count, 1)
+                interface.is_generating.return_value = False
+                self.assertTrue(watcher.deliver_session(root, 8.0))
+                submitted = interface.submit.call_args.args[1]
+                self.assertIn('first', submitted)
+                self.assertIn('second', submitted)
+                self.assertIs(session.turn, turn)
+                interface.stop_button.assert_not_called()
+            finally:
+                release.set()
+
+    def test_grok_steering_is_sent_as_distinct_messages_without_repeating_results(self):
+        session = self.server.sessions[self.new_session()]
+        self.server.worker = threading.current_thread()
+        root = self.fake_web('distinct-steering')
+        session.web = root
+        turn = acp.Turn(2, 'Original', user_id='u0')
+        session.turn = turn
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.is_generating.return_value = False
+        interface.latest_message_is_assistant.return_value = True
+        interface.latest_user_message.return_value = ('u0', 'Original')
+        interface.composer_text.return_value = ''
+        interface.final_assistant_blocks.return_value = None
+        session.ensure_watcher(interface)
+        watcher = session.watcher
+        watcher.bind_routing_session(root, session.routing_id)
+        root.pending_responses.append(PendingResponse('TOOL RESULT', 'SUMMARY'))
+        for request_id, text in [(3, 'First instruction'), (3, 'First instruction'), (4, 'Second instruction')]:
+            self.server.handle({'jsonrpc': '2.0', 'id': request_id, 'method': '_x.ai/interject',
+                                'params': {'sessionId': session.session_id, 'text': text}})
+            self.assertEqual(self.messages()[-1]['result'], {'result': {'status': 'queued'}})
+        self.assertEqual(len(turn.steering), 2)
+        self.assertTrue(watcher.deliver_session(root, 1))
+        self.assertEqual(interface.submit.call_args.args[1], 'First instruction')
+        self.assertEqual(len(root.pending_responses), 2)
+        self.assertFalse(watcher.deliver_session(root, 2))  # stale DOM
+        interface.latest_user_message.return_value = ('u1', 'First instruction')
+        interface.is_generating.return_value = True
+        self.assertFalse(watcher.deliver_session(root, 3))
+        interface.is_generating.return_value = False
+        self.assertTrue(watcher.deliver_session(root, 4))
+        self.assertEqual(interface.submit.call_args.args[1], 'Second instruction')
+        self.assertEqual(len(root.pending_responses), 1)
+        interface.latest_user_message.return_value = ('u2', 'Second instruction')
+        self.assertTrue(watcher.deliver_session(root, 5))
+        self.assertEqual(interface.submit.call_args.args[1], 'TOOL RESULT\n')
+        self.assertFalse(watcher.deliver_session(root, 6))
+        self.assertEqual(interface.submit.call_count, 3)
+        self.assertFalse(turn.cancelled)
+        self.assertIs(session.turn, turn)
+
+    def test_grok_interjection_reaches_chatgpt_before_original_tool_finishes(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        self.server.worker = threading.current_thread()
+        self.addCleanup(self.server.tool_executor.shutdown, wait=True)
+        root = self.fake_web('async-chat')
+        session.web = root
+        turn = acp.Turn(2, 'Original', user_id='original-user')
+        session.turn = turn
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.is_generating.return_value = False
+        interface.latest_user_message.return_value = ('original-user', 'Original')
+        interface.latest_message_is_assistant.return_value = True
+        interface.final_assistant_blocks.return_value = None
+        session.ensure_watcher(interface)
+        watcher = session.watcher
+        watcher.sessions[root.conversation_id] = root
+        watcher.bind_routing_session(root, session.routing_id)
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def local(cwd, call, index):
+            self.assertEqual(cwd, session.cwd)
+            calls.append(call['id'])
+            if call['id'] == 'first':
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('test timed out')
+            return {'ok': True, 'tool': call['tool'], 'id': call['id']}
+        def request(key):
+            return {'session': session.routing_id, 'tool': 'status', 'id': key}
+        def show_request(key):
+            value = request(key)
+            snapshot = AssistantSnapshot(key + '-answer', (json.dumps(value),))
+            interface.latest_assistant_snapshot.return_value = snapshot
+            interface.valid_request_from_snapshot.return_value = (json.dumps(value), value, key + '-fingerprint')
+            return snapshot
+        with mock.patch.object(self.server, 'execute_local', side_effect=local):
+            try:
+                show_request('first')
+                self.assertFalse(watcher.scan_session(root, 1.0))
+                self.assertTrue(watcher.scan_session(root, 2.0))
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(session.has_outstanding_tools())
+                self.server.handle({'jsonrpc': '2.0', 'id': 3, 'method': '_x.ai/interject',
+                                    'params': {'sessionId': session_id, 'text': 'Please also check timing'}})
+                self.assertEqual(self.messages()[-1]['result'], {'result': {'status': 'queued'}})
                 self.assertTrue(watcher.deliver_session(root, 3.0))
                 self.assertIn('Please also check timing', interface.submit.call_args.args[1])
                 self.assertEqual(calls, ['first'])
@@ -1155,6 +1381,28 @@ class AcpServerTests(unittest.TestCase):
         finally:
             self.server.stopping.set()
             self.server.worker.join(timeout=5)
+
+    # The Grok adapter is a protocol compatibility mode of the same server.
+    # Exercise the identical recovery regressions with that mode enabled.
+    def test_grok_closed_tab_followup_reopens_original_conversation_without_replay(self):
+        self.server.grok_compat = 'full-access'
+        self.test_closed_tab_followup_reopens_original_conversation_without_replay()
+
+    def test_grok_active_turn_recovers_closed_tab_without_submitting_again(self):
+        self.server.grok_compat = 'full-access'
+        self.test_active_turn_recovers_closed_tab_without_submitting_again()
+
+    def test_grok_disconnect_invalidates_all_owned_handles_and_preserves_state(self):
+        self.server.grok_compat = 'full-access'
+        self.test_disconnect_invalidates_all_owned_handles_and_preserves_state()
+
+    def test_grok_managed_watcher_retains_missing_tab_and_ignores_duplicate(self):
+        self.server.grok_compat = 'full-access'
+        self.test_managed_watcher_retains_missing_tab_and_ignores_duplicate()
+
+    def test_grok_race_during_submit_is_not_automatically_replayed(self):
+        self.server.grok_compat = 'full-access'
+        self.test_race_during_submit_is_not_automatically_replayed()
 
     def test_close_before_first_prompt_needs_no_browser_and_is_idempotent(self):
         session_id = self.new_session()

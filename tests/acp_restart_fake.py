@@ -44,6 +44,9 @@ class Browser:
     def instrument_conversations_responses(self, _page):
         pass
 
+    def raise_for_page_error(self, _page):
+        pass
+
     def emulate_active_page(self, _page):
         return None
 

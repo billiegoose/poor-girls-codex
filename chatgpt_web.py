@@ -228,6 +228,33 @@ class DeliveryFailureTimeout(RuntimeError):
     pass
 
 
+class ChatGPTPageError(RuntimeError):
+    """A blocking error explicitly displayed by the ChatGPT interface."""
+
+
+# Restrict detection to blocking conversation-loading errors outside the
+# transcript. Ordinary assistant prose, quoted errors and historical message
+# failures must not be interpreted as a new provider failure.
+CHAT_LOAD_ERROR_SCRIPT = r"""() => {
+    const transcript = '[data-message-author-role], [data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"], [data-chatgpt-composer], [contenteditable], textarea, pre, code';
+    const pattern = /^(?:A temporary limit is preventing this chat from loading\.|Unable to load conversation\b|Failed to load conversation\b)/i;
+    for (const root of document.querySelectorAll('body')) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (node.closest(transcript) || node.closest('[hidden], [aria-hidden="true"]')) continue;
+            const text = (node.innerText || '').trim();
+            if (!pattern.test(text) || text.length > 1200) continue;
+            // Prefer the innermost matching element, not a wrapper containing
+            // the whole page or the separate Try again button.
+            if ([...node.children].some(child => pattern.test((child.innerText || '').trim()))) continue;
+            if (!node.getClientRects().length || getComputedStyle(node).visibility !== 'visible') continue;
+            return text.replace(/\s+/g, ' ').replace(/\s+Try again$/i, '');
+        }
+    }
+    return null;
+}"""
+
+
 @dataclass(frozen=True)
 class ImageAttachment:
     name: str
@@ -1401,6 +1428,20 @@ class ChatGPTWeb:
             return button
         return page.get_by_role('button', name='Stop', exact=True)
 
+    @staticmethod
+    def raise_for_page_error(page: Any) -> None:
+        # Best-effort DOM inspection: a disconnected or navigating page should
+        # not mask the original browser exception with a second inspection error.
+        try:
+            message = page.evaluate(CHAT_LOAD_ERROR_SCRIPT)
+        except Exception:
+            return
+        if isinstance(message, str) and re.match(
+            r'^(?:A temporary limit is preventing this chat from loading\.|Unable to load conversation\b|Failed to load conversation\b)',
+            message.strip(), re.IGNORECASE,
+        ):
+            raise ChatGPTPageError(message.strip()) from None
+
     def set_thinking_effort(self, session: WebSession, effort: str) -> None:
         """Select and verify the three-position ChatGPT thinking-effort slider."""
         if effort not in THINKING_EFFORTS:
@@ -1408,7 +1449,12 @@ class ChatGPTWeb:
         label = THINKING_EFFORTS[effort]
         button = session.page.get_by_role('button', name='Select ChatGPT model', exact=True)
         # The composer can appear before the model picker finishes hydrating.
-        button.wait_for(state='visible', timeout=30_000)
+        self.raise_for_page_error(session.page)
+        try:
+            button.wait_for(state='visible', timeout=30_000)
+        except Exception:
+            self.raise_for_page_error(session.page)
+            raise
         selected = button.filter(has_text=re.compile(rf'{label}\s*$'))
         if selected.count() > 0:
             return
@@ -1573,6 +1619,18 @@ class ChatGPTWeb:
     def submit(
         self, session: WebSession, text: str, *, images: tuple[ImageAttachment, ...] = ()
     ) -> None:
+        self.raise_for_page_error(session.page)
+        try:
+            self._submit(session, text, images=images)
+        except ChatGPTPageError:
+            raise
+        except Exception:
+            self.raise_for_page_error(session.page)
+            raise
+
+    def _submit(
+        self, session: WebSession, text: str, *, images: tuple[ImageAttachment, ...] = ()
+    ) -> None:
         if session.thinking_effort is not None:
             self.set_thinking_effort(session, session.thinking_effort)
         self.set_composer_text(session, text)
@@ -1677,6 +1735,7 @@ class ChatGPTWeb:
         while True:
             if should_abort is not None and should_abort():
                 raise RuntimeError('ChatGPT conversation startup cancelled')
+            self.raise_for_page_error(page)
             url = str(page.url)
             persistent = self.conversation_id_for_url(url) is not None
             assistant_started = page.locator(ASSISTANT_START_SELECTOR).count() > 0
@@ -1717,7 +1776,13 @@ class ChatGPTWeb:
             should_abort=should_abort,
         ):
             page.goto(url, wait_until='commit')
-        self.composer(page).last.wait_for(state='visible', timeout=CHATGPT_PAGE_TIMEOUT_SECONDS * 1000)
+        self.raise_for_page_error(page)
+        try:
+            self.composer(page).last.wait_for(state='visible', timeout=CHATGPT_PAGE_TIMEOUT_SECONDS * 1000)
+        except Exception:
+            self.raise_for_page_error(page)
+            raise
+        self.raise_for_page_error(page)
 
     def _create_conversation(
         self,
@@ -2872,7 +2937,15 @@ class WebSessionWatcher:
             self.before_root_delivery(session)
         if not session.pending_responses or self.should_abort():
             return False
-        steered = any(response.is_steering for response in session.pending_responses)
+        # A steering request is an ordinary, distinct user turn. Give it
+        # priority over completed tool results and never concatenate it with
+        # those results or another steering message. Preserve the old batching
+        # path for non-asynchronous watchers.
+        selected = list(session.pending_responses)
+        if self.defer_tool_request is not None:
+            steering = next((r for r in selected if r.is_steering), None)
+            selected = [steering] if steering is not None else selected
+        steered = any(response.is_steering for response in selected)
         if (steered or self.defer_tool_request is not None) and (session.settling_fingerprint or self.interface.is_generating(session)):
             return False
         if self.defer_tool_request is not None:
@@ -2899,12 +2972,12 @@ class WebSessionWatcher:
             if isinstance(latest_user_before, tuple) and len(latest_user_before) == 2
             else None
         )
-        arms_terminal = any(response.arms_terminal for response in session.pending_responses)
+        arms_terminal = any(response.arms_terminal for response in selected)
         rendered = '\n'.join(
-            response.render().rstrip('\n') for response in session.pending_responses
-        ) + '\n'
+            response.render().rstrip('\n') for response in selected
+        ) + ('' if steered and len(selected) == 1 else '\n')
         submitted_text = rendered
-        images = tuple(image for response in session.pending_responses for image in response.images)
+        images = tuple(image for response in selected for image in response.images)
 
         def submit_result(text: str) -> None:
             if images:
@@ -2915,30 +2988,33 @@ class WebSessionWatcher:
         try:
             submit_result(rendered)
         except MessageTooLongError:
-            for response in session.pending_responses:
+            for response in selected:
                 response.compact = True
                 response.set_status('Message too large [retry with summary]')
             fallback = '\n'.join(
-                response.fallback.rstrip('\n') for response in session.pending_responses
-            ) + '\n'
+                response.fallback.rstrip('\n') for response in selected
+            ) + ('' if steered and len(selected) == 1 else '\n')
             try:
                 submit_result(fallback)
                 submitted_text = fallback
             except RuntimeError:
                 self.schedule_delivery_retry(session, now)
                 return False
-            for response in session.pending_responses:
+            for response in selected:
                 response.set_status('[sent summary]')
             session.last_submitted_responses = []
         except RuntimeError:
             self.schedule_delivery_retry(session, now)
             return False
         else:
-            for response in session.pending_responses:
+            for response in selected:
                 response.set_status('[sent summary]' if response.compact else '[sent]')
-            session.last_submitted_responses = list(session.pending_responses)
+            session.last_submitted_responses = list(selected)
 
-        session.pending_responses.clear()
+        # Remove exactly the submitted items; unsent tool results remain
+        # queued and cannot carry the already-delivered steering text.
+        submitted_ids = {id(response) for response in selected}
+        session.pending_responses[:] = [r for r in session.pending_responses if id(r) not in submitted_ids]
         session.delivery_attempt = 0
         session.next_delivery_at = 0.0
         session.delivery_failure_started_at = None

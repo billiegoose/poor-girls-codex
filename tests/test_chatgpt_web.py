@@ -100,6 +100,46 @@ class FakePage:
 
 
 class ChatGPTWebTests(unittest.TestCase):
+    def test_model_picker_reports_visible_chatgpt_error_instead_of_timeout(self) -> None:
+        interface = web.ChatGPTWeb()
+        page = mock.Mock()
+        message = 'A temporary limit is preventing this chat from loading. Please try again later.'
+        page.evaluate.side_effect = [None, message]
+        page.get_by_role.return_value.wait_for.side_effect = TimeoutError('Locator.wait_for: Timeout 30000ms exceeded')
+        with self.assertRaises(web.ChatGPTPageError) as caught:
+            interface.set_thinking_effort(web.WebSession('root', 'Root', page), 'high')
+        self.assertEqual(str(caught.exception), message)
+        page.get_by_role.return_value.evaluate.assert_not_called()
+
+    def test_model_picker_preserves_timeout_without_visible_provider_error(self) -> None:
+        interface = web.ChatGPTWeb()
+        page = mock.Mock()
+        page.evaluate.return_value = None
+        failure = TimeoutError('Locator.wait_for: Timeout 30000ms exceeded')
+        page.get_by_role.return_value.wait_for.side_effect = failure
+        with self.assertRaises(TimeoutError) as caught:
+            interface.set_thinking_effort(web.WebSession('root', 'Root', page), 'high')
+        self.assertIs(caught.exception, failure)
+
+    def test_visible_provider_error_prevents_prompt_submission(self) -> None:
+        interface = web.ChatGPTWeb()
+        page = mock.Mock()
+        message = 'A temporary limit is preventing this chat from loading.'
+        page.evaluate.return_value = message
+        interface.set_composer_text = mock.Mock()
+        with self.assertRaisesRegex(web.ChatGPTPageError, 'temporary limit'):
+            interface.submit(web.WebSession('root', 'Root', page), 'PROMPT')
+        interface.set_composer_text.assert_not_called()
+        page.get_by_role.assert_not_called()
+
+    def test_conversation_start_reports_visible_provider_error(self) -> None:
+        interface = web.ChatGPTWeb()
+        page = mock.Mock()
+        page.evaluate.return_value = 'Unable to load conversation abc'
+        with self.assertRaisesRegex(web.ChatGPTPageError, 'Unable to load conversation abc'):
+            interface.wait_for_started_conversation(page)
+        page.wait_for_timeout.assert_not_called()
+
     def test_thinking_effort_selects_slider_and_verifies_label(self) -> None:
         interface = web.ChatGPTWeb()
         for effort, current, keys in (
