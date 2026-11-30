@@ -957,6 +957,205 @@ class AcpServerTests(unittest.TestCase):
         page.is_closed.return_value = False
         return WebSession(conversation_id, conversation_id, page)
 
+    def test_closed_tab_followup_reopens_original_conversation_without_replay(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        root = self.fake_web('saved-chat')
+        old_page = root.page
+        old_page.is_closed.return_value = True
+        root.seen_fingerprints.add('already-executed')
+        pending = PendingResponse('completed result', 'summary')
+        root.pending_responses.append(pending)
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.is_connected.return_value = True
+        interface.is_generating.return_value = False
+        interface.latest_user_message.return_value = ('old-user', 'Old prompt')
+        reopened = self.fake_web('saved-chat')
+        interface.open_conversation.return_value = reopened
+        session.conversation_id = root.conversation_id
+        session.web = root
+        session.ensure_watcher(interface)
+        session.watcher.sessions[root.conversation_id] = root
+        session.watcher.bind_routing_session(root, session.routing_id)
+        self.server.interface_factory = mock.Mock(return_value=interface)
+        submitted = threading.Event()
+
+        def submit(web, text):
+            self.assertIs(web, root)
+            self.assertIs(web.page, reopened.page)
+            self.assertIn('completed result', text)
+            self.assertTrue(text.endswith('Resume'))
+            submitted.set()
+
+        interface.submit.side_effect = submit
+        with mock.patch.object(session.watcher, 'step', return_value=False):
+            self.send_prompt(session_id, 50, 'Resume')
+            try:
+                self.assertTrue(submitted.wait(5))
+                self.assertEqual(interface.open_conversation.call_args.args, ('saved-chat',))
+                interface.open_conversation.assert_called_once()
+                interface.submit.assert_called_once()
+                interface.create_root_conversation.assert_not_called()
+                self.assertEqual(root.seen_fingerprints, {'already-executed'})
+                self.assertIs(session.watcher.sessions_by_routing_id[session.routing_id], root)
+                old_page.close.assert_not_called()
+            finally:
+                self.server.stopping.set()
+                self.server.worker.join(timeout=5)
+
+    def test_active_turn_recovers_closed_tab_without_submitting_again(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.is_connected.return_value = True
+        root = self.fake_web('active-recovery')
+        old_page = root.page
+        reopened = self.fake_web(root.conversation_id)
+        interface.create_root_conversation.return_value = root
+        interface.open_conversation.return_value = reopened
+        self.server.interface_factory = mock.Mock(return_value=interface)
+        session.ensure_watcher(interface)
+        expectation = TerminalExpectation('tool result', 'previous-user')
+        scans = []
+
+        def step():
+            scans.append(root.page)
+            if len(scans) == 1:
+                root.seen_fingerprints.add('claimed-tool')
+                root.terminal_expectation = expectation
+                old_page.is_closed.return_value = True
+            else:
+                self.assertIs(root.page, reopened.page)
+                self.assertIs(root.terminal_expectation, expectation)
+                self.assertEqual(root.seen_fingerprints, {'claimed-tool'})
+                session.complete('Recovered response')
+            return True
+
+        with (mock.patch.object(session.watcher, 'step', side_effect=step),
+              mock.patch.object(session, 'observe_stream'),
+              mock.patch.object(session, 'check_completion')):
+            self.send_prompt(session_id, 53, 'Start once')
+            try:
+                deadline = time.monotonic() + 5
+                while not any(m.get('id') == 53 for m in self.messages()) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual([m for m in self.messages() if m.get('id') == 53], [
+                    {'jsonrpc': '2.0', 'id': 53, 'result': {'stopReason': 'end_turn'}},
+                ])
+                self.assertEqual(scans, [old_page, reopened.page])
+                interface.create_root_conversation.assert_called_once()
+                interface.open_conversation.assert_called_once()
+                interface.submit.assert_not_called()
+            finally:
+                self.server.stopping.set()
+                self.server.worker.join(timeout=5)
+
+    def test_disconnect_invalidates_all_owned_handles_and_preserves_state(self):
+        first = self.server.sessions[self.new_session()]
+        second = self.server.sessions[self.new_session()]
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.is_connected.return_value = False
+        for session, name in ((first, 'first-chat'), (second, 'second-chat')):
+            root = self.fake_web(name)
+            root.seen_fingerprints.add(name)
+            root.pending_responses.append(PendingResponse(name, name))
+            root.terminal_expectation = TerminalExpectation(name, 'previous')
+            session.web = root
+            session.conversation_id = name
+            session.ensure_watcher(interface)
+            session.watcher.sessions[name] = root
+            session.watcher.bind_routing_session(root, session.routing_id)
+        child = self.fake_web('child-chat')
+        first.watcher.sessions[child.conversation_id] = child
+        first.watcher.bind_routing_session(child, first.routing_id + '::child')
+        original = [(web, web.page, web.terminal_expectation) for session in (first, second)
+                    for web in session.owned_webs()]
+        self.server.ensure_browser_connection(interface)
+        interface.close.assert_called_once()
+        interface.connect.assert_called_once()
+        interface.open_conversation.assert_not_called()
+        for web, _, _ in original:
+            self.assertIsNone(web.page)
+            self.assertIsNone(web.cdp_session)
+        interface.open_conversation.side_effect = lambda cid, **kwargs: self.fake_web(cid)
+        first.recover_browser_pages(interface)
+        second.recover_browser_pages(interface)
+        self.assertEqual([call.args[0] for call in interface.open_conversation.call_args_list],
+                         ['first-chat', 'child-chat', 'second-chat'])
+        for web, old_page, expectation in original:
+            self.assertIsNot(web.page, old_page)
+            self.assertIs(web.terminal_expectation, expectation)
+            old_page.close.assert_not_called()
+        self.assertEqual(first.web.seen_fingerprints, {'first-chat'})
+        self.assertEqual(second.web.pending_responses[0].result, 'second-chat')
+        self.assertIs(first.watcher.sessions_by_routing_id[first.routing_id + '::child'], child)
+        interface.submit.assert_not_called()
+        interface.create_root_conversation.assert_not_called()
+
+    def test_managed_watcher_retains_missing_tab_and_ignores_duplicate(self):
+        session = self.server.sessions[self.new_session()]
+        root = self.fake_web('original')
+        duplicate = self.fake_web('original')
+        root.seen_fingerprints.add('claimed')
+        root.pending_responses.append(PendingResponse('result', 'summary'))
+        interface = mock.Mock(spec=ChatGPTWeb)
+        session.web = root
+        session.ensure_watcher(interface)
+        session.watcher.sessions[root.conversation_id] = root
+        session.watcher.bind_routing_session(root, session.routing_id)
+        root.page.is_closed.return_value = True
+        for pages in ([], [duplicate.page]):
+            interface.pages.return_value = pages
+            session.watcher.refresh_sessions()
+            self.assertIs(session.watcher.sessions['original'], root)
+            self.assertIs(session.watcher.sessions_by_routing_id[session.routing_id], root)
+            self.assertIsNot(root.page, duplicate.page)
+            self.assertEqual(root.seen_fingerprints, {'claimed'})
+            self.assertEqual(root.pending_responses[0].result, 'result')
+        interface.instrument_conversations_responses.assert_not_called()
+
+    def test_race_during_submit_is_not_automatically_replayed(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        root = self.fake_web('race-chat')
+        session.web = root
+        session.conversation_id = root.conversation_id
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.is_connected.return_value = True
+        interface.is_generating.return_value = False
+        interface.latest_user_message.return_value = ('old-user', 'Old')
+        interface.submit.side_effect = RuntimeError(
+            'Locator.count: Target page, context or browser has been closed')
+        session.ensure_watcher(interface)
+        session.watcher.sessions[root.conversation_id] = root
+        session.watcher.bind_routing_session(root, session.routing_id)
+        self.server.interface_factory = mock.Mock(return_value=interface)
+        self.send_prompt(session_id, 51, 'Possibly submitted')
+        try:
+            deadline = time.monotonic() + 5
+            while not any(m.get('id') == 51 for m in self.messages()) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len([m for m in self.messages() if m.get('id') == 51]), 1)
+            self.assertIn('Target page', next(m for m in self.messages() if m.get('id') == 51)['error']['message'])
+            interface.submit.assert_called_once_with(root, 'Possibly submitted')
+            interface.open_conversation.assert_not_called()
+            self.assertIsNone(root.page)
+            self.assertIsNone(session.turn)
+            interface.open_conversation.return_value = self.fake_web('race-chat')
+            interface.submit.side_effect = None
+            with mock.patch.object(session.watcher, 'step', return_value=False):
+                self.send_prompt(session_id, 52, 'Resume explicitly')
+                deadline = time.monotonic() + 5
+                while interface.submit.call_count < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(interface.submit.call_count, 2)
+                self.assertEqual(interface.submit.call_args.args, (root, 'Resume explicitly'))
+                interface.open_conversation.assert_called_once()
+                interface.create_root_conversation.assert_not_called()
+        finally:
+            self.server.stopping.set()
+            self.server.worker.join(timeout=5)
+
     def test_close_before_first_prompt_needs_no_browser_and_is_idempotent(self):
         session_id = self.new_session()
         for request_id in (2, 3):

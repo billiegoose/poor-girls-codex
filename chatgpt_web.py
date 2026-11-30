@@ -452,12 +452,18 @@ class ChatGPTWeb:
             self._playwright = None
             raise
 
+    def is_connected(self) -> bool:
+        return self._browser is not None and self._browser.is_connected()
+
     def close(self) -> None:
         # The browser is user-owned. Stopping Playwright detaches; never browser.close().
-        if self._playwright is not None:
-            self._playwright.stop()
-        self._playwright = None
-        self._browser = None
+        try:
+            if self._playwright is not None:
+                self._playwright.stop()
+        finally:
+            self._playwright = None
+            self._browser = None
+            self._instrumented_page_ids.clear()
 
     @staticmethod
     def conversation_id_for_url(url: str) -> str | None:
@@ -2275,8 +2281,10 @@ class WebSessionWatcher:
         live: set[str] = set()
         for page in self.interface.pages():
             conversation_id = ChatGPTWeb.conversation_id_for_url(str(page.url))
-            if self.managed_only and conversation_id not in self.sessions:
-                continue
+            if self.managed_only:
+                owned = self.sessions.get(conversation_id)
+                if owned is None or owned.page is not page:
+                    continue
             self.interface.instrument_conversations_responses(page)
             label = None
             if conversation_id is None:
@@ -2345,9 +2353,14 @@ class WebSessionWatcher:
                         session,
                         protocol if isinstance(self.interface, ChatGPTWeb) else None,
                     )
-            else:
+            elif not self.managed_only:
                 session.page = page
 
+        # ACP owns these sessions independently of the lifetime of a tab.
+        # Its browser worker reopens missing pages in place, retaining claims,
+        # pending results, and routing bindings. Never discard them here.
+        if self.managed_only:
+            return
         for conversation_id in list(self.sessions):
             if conversation_id not in live:
                 session = self.sessions.pop(conversation_id)

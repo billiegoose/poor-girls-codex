@@ -784,6 +784,39 @@ class AcpSession:
                 self.web = web
         self.restart_webs = None
 
+    def owned_webs(self) -> list[WebSession]:
+        webs = list(self.watcher.sessions.values()) if self.watcher is not None else []
+        if self.web is not None and not any(web is self.web for web in webs):
+            webs.append(self.web)
+        return webs
+
+    def recover_browser_pages(self, interface: ChatGPTWeb) -> None:
+        """Replace dead handles, not logical sessions or their tool claims."""
+        for web in self.owned_webs():
+            if web.page is not None and web.page.is_closed() is not True:
+                continue
+            web.page = None
+            web.cdp_session = None
+            if self.closing or self.server.stopping.is_set() or (self.turn and self.turn.cancelled):
+                return
+            reopened = interface.open_conversation(
+                web.conversation_id,
+                should_abort=lambda: (self.closing or self.server.stopping.is_set()
+                                      or bool(self.turn and self.turn.cancelled)),
+                on_login_required=self.notify_login_required,
+            )
+            if reopened.conversation_id != web.conversation_id:
+                reopened.page.close()
+                raise RuntimeError('Reopened ChatGPT conversation does not match the ACP session')
+            web.page = reopened.page
+            web.cdp_session = interface.emulate_active_page(web.page)
+            if self.watcher is not None:
+                self.watcher.sessions[web.conversation_id] = web
+                if web.routing_session_id is not None:
+                    self.watcher.sessions_by_routing_id[web.routing_session_id] = web
+            print(f'  [acp:{self.session_id}] reopened ChatGPT conversation {web.conversation_id}',
+                  file=sys.stderr)
+
     def notify_login_required(self, message: str) -> None:
         self.turn_update(self.turn, {
             'sessionUpdate': 'agent_message_chunk',
@@ -1078,14 +1111,12 @@ class AcpSession:
         Do not close a page that the user navigated away from its original
         ChatGPT conversation. Do not touch other browser pages or contexts.
         """
-        owned = list(self.watcher.sessions.values()) if self.watcher is not None else []
-        if self.web is not None:
-            owned.append(self.web)
+        owned = self.owned_webs()
         seen_pages: set[int] = set()
         failures: list[str] = []
         for web in owned:
             page = web.page
-            if id(page) in seen_pages:
+            if page is None or id(page) in seen_pages:
                 continue
             seen_pages.add(id(page))
             try:
@@ -1505,6 +1536,29 @@ class AcpServer:
             self.worker = threading.Thread(target=self.worker_loop, name='pgc-acp-browser', daemon=True)
             self.worker.start()
 
+    def ensure_browser_connection(self, interface: ChatGPTWeb) -> None:
+        # Use the same transport object: existing watcher callbacks and async
+        # tool closures capture it. A new CDP connection invalidates every old
+        # Playwright page, even those belonging to other ACP sessions.
+        is_connected = getattr(interface, 'is_connected', None)
+        if not callable(is_connected) or is_connected() is not False:
+            return
+        for session in list(self.sessions.values()):
+            for web in session.owned_webs():
+                web.page = None
+                web.cdp_session = None
+        interface.close()
+        interface.connect()
+
+    @staticmethod
+    def invalidate_closed_root(session: AcpSession, exc: Exception) -> None:
+        # A page can close between the liveness check and a Locator operation.
+        # Do not retry a prompt whose Send click may already have succeeded.
+        if (session.web is not None and
+                'Target page, context or browser has been closed' in str(exc)):
+            session.web.page = None
+            session.web.cdp_session = None
+
     def worker_loop(self) -> None:
         interface: ChatGPTWeb | None = None
         try:
@@ -1561,10 +1615,14 @@ class AcpServer:
                             first_start = session.web is None
                             try:
                                 if interface is None:
-                                    interface = self.interface_factory(self.cdp_url)
-                                    interface.connect()
+                                    candidate = self.interface_factory(self.cdp_url)
+                                    candidate.connect()
+                                    interface = candidate
+                                self.ensure_browser_connection(interface)
+                                session.recover_browser_pages(interface)
                                 self.in_workspace(session, lambda: session.start(interface))
                             except Exception as exc:
+                                self.invalidate_closed_root(session, exc)
                                 if first_start and session.web is not None:
                                     try:
                                         session.close_owned_tabs()
@@ -1587,6 +1645,21 @@ class AcpServer:
                     if not session.turn.started:
                         continue
                     try:
+                        try:
+                            self.ensure_browser_connection(interface)
+                            session.recover_browser_pages(interface)
+                        except Exception as exc:
+                            # Preserve claims and completed tool results. A later
+                            # explicit prompt can try to reattach again. Do not
+                            # loop forever on a disconnected CDP transport.
+                            if not session.has_outstanding_tools() and session.turn is not None:
+                                if session.web is not None:
+                                    session.web.pending_responses = [
+                                        response for response in session.web.pending_responses
+                                        if not response.is_steering
+                                    ]
+                                session.finish_turn(session.turn, error=f'ChatGPT browser recovery: {exc}')
+                            continue
                         session.sync_thinking_effort()
                         if session.recover_completion(interface):
                             continue
@@ -1598,6 +1671,7 @@ class AcpServer:
                                 session.check_completion(interface)
                         self.in_workspace(session, step)
                     except Exception as exc:
+                        self.invalidate_closed_root(session, exc)
                         print(f'  [acp:{session.session_id}] watcher error: {exc}', file=sys.stderr)
                         # Retain the active turn: transient browser errors may recover.
         finally:
