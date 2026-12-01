@@ -663,12 +663,10 @@ class AcpSession:
                     discrepancy = difference_percent(original_md, final_markdown)
                     if discrepancy:
                         test_file = save_markdown_regression(original_md, final_markdown, final_html)
-                        self.turn_update(turn, {
-                            'sessionUpdate': 'agent_message_chunk',
-                            'content': {'type': 'text', 'text': (
-                                f'\n\n({discrepancy:g}% of Markdown reconstructed differently. '
-                                f'See [unit test file]({test_file}) to investigate.)')},
-                        })
+                        # Diagnostics are not assistant content. Appending them
+                        # can invalidate machine-readable terminal responses.
+                        print(f'  [acp] {discrepancy:g}% of Markdown reconstructed differently; '
+                              f'regression: {test_file}', file=sys.stderr)
             except Exception as exc:
                 print(f'  [acp] optional Markdown diagnostic failed: {exc}', file=sys.stderr)
         if message_id:

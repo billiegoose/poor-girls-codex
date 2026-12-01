@@ -12,7 +12,59 @@ from acp_tool_display import display_name, display_title, display_input, display
 from chatgpt_web import AssistantSnapshot, ChatGPTWeb, WebSession, raw_assistant_markdown
 
 
+def code_widget(label, content, *, language=None):
+    from html import escape
+    attrs = f' data-language="{escape(language, quote=True)}"' if language else ''
+    return (
+        '<div data-client-defined-widget="code_block">'
+        f'<div data-chatgpt-copy-code="{escape(content, quote=True)}">'
+        '<div data-code-block="true" data-markdown-copy="code-block">'
+        '<div data-markdown-copy="exclude"><svg></svg>'
+        f'<div class="min-w-0 truncate flex-1">{escape(label)}</div>'
+        '<button>Copy code</button></div><div><div>'
+        f'<pre><code{attrs}><span>{escape(content)}</span></code></pre>'
+        '</div></div></div></div></div>'
+    )
+
+
 class MarkdownTests(unittest.TestCase):
+    def test_native_code_widget_preserves_custom_fence_and_exact_payload(self):
+        payload = json.dumps({'summary': 'hello <world>', 'about': '**bold**\nnext'}, indent=2)
+        expected = '```yardmaster-result\n' + payload + '\n```'
+        self.assertEqual(html_to_markdown(code_widget('yardmaster-result', payload)), expected)
+        self.assertEqual(html_to_markdown('<p>Before</p>' + code_widget('yardmaster-result', payload)
+                                          + '<p>After</p>'), 'Before\n\n' + expected + '\n\nAfter')
+
+    def test_code_widget_header_is_metadata_not_prose(self):
+        self.assertEqual(html_to_markdown(code_widget('Python', 'print(42)')), '```python\nprint(42)\n```')
+        self.assertEqual(html_to_markdown(code_widget('JSON', '{"a":1}')), '```json\n{"a":1}\n```')
+        self.assertEqual(html_to_markdown(code_widget('Plain text', '  hello\n\n')), '```\n  hello\n\n\n```')
+        self.assertEqual(html_to_markdown(code_widget('C++', 'int x;')), '```cpp\nint x;\n```')
+        self.assertEqual(html_to_markdown(code_widget('Code', '```\nhi', language='Custom-Tag_v2')),
+                         '````Custom-Tag_v2\n```\nhi\n````')
+
+    def test_source_div_preserves_unsupported_language_and_multiline_code(self):
+        from html import escape
+        payload = '{\n  "summary": "hello <world>",\n  "about": "**bold**"\n}\n'
+        for language in ('toml', 'yardmaster-result', 'CustomTag'):
+            html = ('<div data-client-defined-widget="code_block">'
+                    '<div data-markdown-copy="code-block">'
+                    '<div data-markdown-copy="exclude"><div class="truncate">'
+                    + language + '</div></div>'
+                    '<div data-code-block-source="true"><code data-language="'
+                    + language + '"><span>' + escape(payload) + '</span></code></div></div></div>')
+            self.assertEqual(html_to_markdown(html), '```' + language + '\n' + payload + '\n```')
+        self.assertEqual(html_to_markdown(code_widget('CustomTag', 'hello')), '```CustomTag\nhello\n```')
+
+    def test_literal_fence_from_import_retry(self):
+        from html import escape
+        from acp_markdown_diagnostics import difference_percent
+        markdown = '```yardmaster-result\n{\n  "summary": "hello",\n  "about": "**bold**"\n}\n```'
+        html = '<p data-d-component="text"><span data-d-stream-run>' + escape(markdown) + '</span></p>'
+        self.assertEqual(html_to_markdown(html), markdown)
+        self.assertEqual(difference_percent('<escape>' + markdown + '</escape>', markdown), 0)
+        self.assertGreater(difference_percent('<escape>' + markdown + '</escape>', markdown.replace('yardmaster-result', 'json')), 0)
+
     def test_rich_prose_headings_links_and_code(self):
         source = (
             '<h2>Result</h2><p><strong>Passed</strong> with '
@@ -618,6 +670,29 @@ class AcpStreamingTests(unittest.TestCase):
             fixture = next(output_dir.glob('*.json.gz'))
             self.assertEqual(fixture.stat().st_mode & 0o777, 0o600)
 
+    def test_custom_fence_is_delivered_intact_as_terminal_acp_message(self):
+        from html import escape
+        payload = json.dumps({'summary': 'Example', 'about': 'Line one\nLine two'}, indent=2)
+        markdown = '```yardmaster-result\n' + payload + '\n```'
+        for html, original in [(code_widget('yardmaster-result', payload), markdown),
+                               ('<p><span>' + escape(markdown) + '</span></p>', '<escape>' + markdown + '</escape>')]:
+            with self.subTest(original=original):
+                self.setUp()
+                interface = mock.Mock(spec=ChatGPTWeb)
+                interface.final_assistant_blocks.return_value = {
+                    'id': 'a1', 'html': html, 'blocks': [self.block(html)]}
+                interface.fetch_conversation_payload.return_value = {
+                    'current_node': 'a1', 'mapping': {'a1': {'message': {
+                        'id': 'a1', 'author': {'role': 'assistant'},
+                        'content': {'content_type': 'text', 'parts': [original]}, 'metadata': {}}}}}
+                self.session.stream_blocks('a1', [self.block(html)])
+                self.assertEqual(self.updates(), [])
+                with mock.patch('acp_markdown_diagnostics.save_markdown_regression') as save:
+                    self.session.finish_dom_response(interface, self.web, payload, 'a1')
+                save.assert_not_called()
+                self.assertEqual(''.join(u['content']['text'] for u in self.updates()), markdown)
+                self.assertEqual(self.messages()[-1]['result']['stopReason'], 'end_turn')
+
     def test_api_diagnostic_diff_does_not_replace_dom_answer(self):
         import tempfile
         from pathlib import Path
@@ -633,12 +708,14 @@ class AcpStreamingTests(unittest.TestCase):
             from acp_markdown_diagnostics import save_markdown_regression as original
             def save(a, b, c):
                 return original(a, b, c, base_dir=Path(tmp))
-            with mock.patch('acp_markdown_diagnostics.save_markdown_regression', side_effect=save):
+            with mock.patch('acp_markdown_diagnostics.save_markdown_regression', side_effect=save), \
+                    mock.patch('sys.stderr', io.StringIO()) as stderr:
                 self.session.finish_dom_response(interface, self.web, 'Plain', 'a1')
             outputs = [u['content']['text'] for u in self.updates()]
-            self.assertEqual(outputs[0], 'Plain')
-            self.assertIn('% of Markdown reconstructed differently', outputs[1])
-            self.assertIn('unit test file', outputs[1])
+            self.assertEqual(outputs, ['Plain'])
+            self.assertIn('% of Markdown reconstructed differently', stderr.getvalue())
+            self.assertIn('regression:', stderr.getvalue())
+            self.assertEqual(len(list(Path(tmp).glob('*.json.gz'))), 1)
             self.assertNotIn('Updated complete response:', ''.join(outputs))
             self.assertEqual(interface.fetch_conversation_payload.call_count, 1)
 

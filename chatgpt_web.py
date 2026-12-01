@@ -103,7 +103,10 @@ ACP_STREAM_OBSERVER_SCRIPT = r"""(options) => {
         const walk = element => {
             if (skip.has(element.tagName) || element.hasAttribute('hidden') ||
                 element.getAttribute('aria-hidden') === 'true') return;
-            if (blocksTags.has(element.tagName)) {
+            // Code widgets contain the language header, copy payload and pre.
+            // Do not split them into a standalone label and unlabeled code.
+            const codeWidget = element.matches('[data-client-defined-widget="code_block"], [data-chatgpt-copy-code], [data-markdown-copy="code-block"], [data-code-block="true"]');
+            if (codeWidget || blocksTags.has(element.tagName)) {
                 blocks.push({html:element.outerHTML, text:(element.innerText || '').trim()});
                 return;
             }

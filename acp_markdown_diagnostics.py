@@ -23,6 +23,11 @@ def normalize_markdown(value: str) -> str:
     Paragraph wrapping and blank lines are cosmetic for this diagnostic;
     fenced-code contents, table rows, list structure, and headings are not.
     """
+    # A literal fenced response may be wrapped in a presentation escape.
+    # The renderer removes the wrapper; it is not part of the delivered code.
+    literal = re.fullmatch(r'<escape>((?:`{3,}|~{3,})[^\n]*\n[\s\S]*\n(?:`{3,}|~{3,}))</escape>', value.strip())
+    if literal:
+        value = literal.group(1)
     lines = value.replace('\r\n', '\n').replace('\r', '\n').split('\n')
     output: list[str] = []
     code_fence: tuple[str, int] | None = None

@@ -89,16 +89,79 @@ def _inline(node: _Element | str) -> str:
     return content
 
 
+def _descendants(node: _Element):
+    for child in node.children:
+        if isinstance(child, _Element):
+            yield child
+            yield from _descendants(child)
+
+
+def _language(node: _Element) -> str:
+    classes = node.attrs.get('class', '').split()
+    return (next((value.removeprefix('language-') for value in classes
+                  if value.startswith('language-')), '') or node.attrs.get('data-language', ''))
+
+
+def _fenced_code(content: str, language: str) -> str:
+    language = re.sub(r'[^\w+.-]', '', language)
+    fence = '`' * max(3, max((len(match.group()) for match in re.finditer(r'`+', content)), default=0) + 1)
+    return f'{fence}{language}\n{content}\n{fence}'
+
+
+def _is_code_widget(node: _Element) -> bool:
+    return (node.attrs.get('data-client-defined-widget') == 'code_block'
+            or node.attrs.get('data-markdown-copy') == 'code-block'
+            or node.attrs.get('data-code-block') == 'true'
+            or 'data-chatgpt-copy-code' in node.attrs)
+
+
+def _widget_code(node: _Element) -> str | None:
+    # The language header and pre are siblings in ChatGPT's code widget.
+    # Treat the whole widget as one semantic block, not as prose plus code.
+    elements = [node, *_descendants(node)]
+    pre = next((element for element in elements if element.tag == 'pre'), None)
+    copy = next((element for element in elements if 'data-chatgpt-copy-code' in element.attrs), None)
+    # Unsupported/custom languages may use a source div instead of a pre.
+    source = next((element for element in elements
+                   if element.attrs.get('data-code-block-source') == 'true'), None)
+    body = pre or source
+    code = next((element for element in _descendants(body) if element.tag == 'code'), None) if body else None
+    if body is None and copy is None:
+        return None
+    language = next((value for element in [code, body, *elements]
+                     if element is not None and (value := _language(element))), '')
+    if not language:
+        header = next((element for element in elements
+                       if element.attrs.get('data-markdown-copy') == 'exclude'
+                       and any(isinstance(child, _Element) and 'truncate' in child.attrs.get('class', '').split()
+                               for child in element.children)), None)
+        if header is not None:
+            label = next(_text(child).strip() for child in header.children
+                         if isinstance(child, _Element) and 'truncate' in child.attrs.get('class', '').split())
+            # Display names for familiar languages are title-cased. Do not
+            # whitelist custom identifiers: downstream tools use arbitrary tags.
+            aliases = {'plain text': '', 'plaintext': '', 'code': '', 'text': 'text',
+                       'c++': 'cpp', 'c#': 'csharp', 'shell': 'sh', 'shell script': 'sh',
+                       'objective-c': 'objective-c', 'visual basic': 'vb',
+                       'python': 'python', 'json': 'json', 'bash': 'bash', 'javascript': 'javascript',
+                       'typescript': 'typescript', 'html': 'html', 'css': 'css', 'sql': 'sql',
+                       'rust': 'rust', 'java': 'java', 'ruby': 'ruby', 'go': 'go', 'yaml': 'yaml',
+                       'markdown': 'markdown', 'xml': 'xml', 'swift': 'swift', 'kotlin': 'kotlin'}
+            language = aliases.get(label.lower(), label)
+    # The copy attribute is the widget's actual code, without the presentation
+    # header or syntactic newline. Preserve its whitespace and blank lines.
+    if copy is not None:
+        content = copy.attrs['data-chatgpt-copy-code']
+    else:
+        content = _text(code or body)
+    return _fenced_code(content, language)
+
+
 def _code(node: _Element) -> str:
     code = next((child for child in node.children if isinstance(child, _Element) and child.tag == 'code'), None)
     source = code or node
     content = _text(source).rstrip('\n')
-    classes = source.attrs.get('class', '').split()
-    language = next((value.removeprefix('language-') for value in classes if value.startswith('language-')), '')
-    language = language or source.attrs.get('data-language', '') or node.attrs.get('data-language', '')
-    language = re.sub(r'[^\w+.-]', '', language)
-    fence = '`' * max(3, max((len(match.group()) for match in re.finditer(r'`+', content)), default=0) + 1)
-    return f'{fence}{language}\n{content}\n{fence}'
+    return _fenced_code(content, _language(source) or _language(node))
 
 
 def _list(node: _Element, depth: int = 0) -> str:
@@ -155,6 +218,12 @@ def _blocks(node: _Element) -> list[str]:
         if child.tag in _SKIP:
             continue
         tag = child.tag
+        if _is_code_widget(child):
+            value = _widget_code(child)
+            if value is not None:
+                flush()
+                results.append(value)
+                continue
         if tag not in _BLOCK:
             inline.append(_inline(child))
             continue
