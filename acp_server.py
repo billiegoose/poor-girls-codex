@@ -1394,6 +1394,7 @@ class AcpServer:
                     'agentInfo': {'name': 'poor-girls-codex', 'title': "Poor Girl's Codex", 'version': '1.0.13' if self.grok_compat else '0.1.0'},
                     'authMethods': [],
                     '_meta': {
+                        'steering': {'supported': True},
                         'pgc/steering': {'method': '_pgc/steer', 'interruptsTools': False},
                         **({'modelState': grok_compat_models()} if self.grok_compat else {}),
                     },
@@ -1519,10 +1520,23 @@ class AcpServer:
                     self.jobs.put(('prompt', session.session_id))
                 self.ensure_worker()
                 return
-            if method in ('_pgc/steer', '_x.ai/interject'):
+            if method in ('_session/steering', '_pgc/steer', '_x.ai/interject'):
                 if not is_request:
                     return
                 session = self.get_session(params)
+                idle_prompt_required = False
+                if method == '_session/steering':
+                    meta = params.get('_meta')
+                    if meta is not None:
+                        if not isinstance(meta, dict):
+                            raise ValueError('_meta must be an object or null')
+                        steering = meta.get('steering', {})
+                        if not isinstance(steering, dict):
+                            raise ValueError('_meta.steering must be an object')
+                        if 'idleBehavior' in steering:
+                            if steering['idleBehavior'] != 'promptRequired':
+                                raise ValueError('idleBehavior must be promptRequired')
+                            idle_prompt_required = True
                 if method == '_x.ai/interject':
                     # Existing T3 Grok native steering: text plus optional ACP
                     # content blocks. Feed the same additive queue as PGC ACP.
@@ -1540,14 +1554,23 @@ class AcpServer:
                 acknowledgment = {'status': 'queued'}
                 if method == '_x.ai/interject':
                     acknowledgment = {'result': acknowledgment}
+                elif method == '_session/steering':
+                    acknowledgment = {'outcome': 'injected'}
                 with self.state_lock:
                     turn = session.turn
-                    if (turn is not None and not turn.cancelled
+                    if (not session.closing and turn is not None and not turn.cancelled
                             and request_id in turn.steering_request_ids):
                         # A retransmitted RPC is not another user instruction.
                         self.respond(request_id, acknowledgment)
                     elif not session.queue_steering(prompt, images):
-                        self.error(request_id, -32000, 'No active ACP turn to steer')
+                        if method == '_session/steering' and idle_prompt_required and not session.closing:
+                            # Do not retain input or create a prompt. The client
+                            # owns the fallback and its completion response.
+                            self.respond(request_id, {'outcome': 'promptRequired', 'reason': 'noRunningTurn'})
+                        elif method == '_session/steering' and not session.closing:
+                            self.error(request_id, -32000, 'Autonomous idle steering is not supported; use idleBehavior promptRequired')
+                        else:
+                            self.error(request_id, -32000, 'No active ACP turn to steer')
                     else:
                         turn.steering_request_ids.add(request_id)
                         print(f'  [acp] accepted steering request {request_id!r} via {method}', file=sys.stderr)

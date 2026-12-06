@@ -632,6 +632,12 @@ class AcpServerTests(unittest.TestCase):
         self.assertFalse(session.turn.cancelled)
 
     def test_async_steering_reaches_chatgpt_before_original_tool_finishes(self):
+        self.check_async_steering_reaches_chatgpt_before_original_tool_finishes('_pgc/steer', {'status': 'queued'})
+
+    def test_shared_steering_reaches_chatgpt_before_original_tool_finishes(self):
+        self.check_async_steering_reaches_chatgpt_before_original_tool_finishes('_session/steering', {'outcome': 'injected'})
+
+    def check_async_steering_reaches_chatgpt_before_original_tool_finishes(self, method, acknowledgment):
         session_id = self.new_session()
         session = self.server.sessions[session_id]
         self.server.worker = threading.current_thread()
@@ -674,9 +680,9 @@ class AcpServerTests(unittest.TestCase):
                 self.assertTrue(watcher.scan_session(root, 2.0))
                 self.assertTrue(entered.wait(2))
                 self.assertTrue(session.has_outstanding_tools())
-                self.server.handle({'jsonrpc': '2.0', 'id': 3, 'method': '_pgc/steer',
+                self.server.handle({'jsonrpc': '2.0', 'id': 3, 'method': method,
                                     'params': {'sessionId': session_id, 'prompt': [{'type': 'text', 'text': 'Please also check timing'}]}})
-                self.assertEqual(self.messages()[-1]['result'], {'status': 'queued'})
+                self.assertEqual(self.messages()[-1]['result'], acknowledgment)
                 self.assertTrue(watcher.deliver_session(root, 3.0))
                 self.assertIn('Please also check timing', interface.submit.call_args.args[1])
                 self.assertEqual(calls, ['first'])
@@ -906,6 +912,89 @@ class AcpServerTests(unittest.TestCase):
                 self.assertTrue(result['ok'], result)
                 self.assertIn(expected, result['content'])
                 self.assertEqual(os.getcwd(), original)
+
+    def shared_steer(self, session_id, request_id, prompt=None, **overrides):
+        self.server.handle({'jsonrpc': '2.0', 'id': request_id, 'method': '_session/steering',
+                            'params': {'sessionId': session_id,
+                                       'prompt': [{'type': 'text', 'text': 'Extra'}] if prompt is None else prompt,
+                                       '_meta': {'steering': {'idleBehavior': 'promptRequired'}},
+                                       **overrides}})
+        return self.messages()[-1]
+
+    def test_shared_steering_capability_and_idle_fallback(self):
+        session_id = self.new_session()
+        self.assertEqual(self.messages()[0]['result']['_meta']['steering'], {'supported': True})
+        session = self.server.sessions[session_id]
+        self.assertEqual(self.shared_steer(session_id, 2)['result'],
+                         {'outcome': 'promptRequired', 'reason': 'noRunningTurn'})
+        for i, meta in enumerate((None, {}, {'steering': {}}), 3):
+            self.assertEqual(self.shared_steer(session_id, i, _meta=meta)['error']['code'], -32000)
+        self.assertIsNone(session.turn)
+        self.assertIsNone(self.server.worker)
+        self.assertTrue(self.server.jobs.empty())
+        with mock.patch.object(self.server, 'ensure_worker'):
+            self.send_prompt(session_id, 6, 'Extra')
+        self.assertEqual(session.turn.prompt, 'Extra')
+        self.assertEqual(session.turn.steering, [])
+
+    def test_shared_steering_validates_before_consuming_input(self):
+        session_id = self.new_session()
+        turn = self.server.sessions[session_id].turn = acp.Turn(2, 'Original')
+        invalid = [
+            {'_meta': []}, {'_meta': {'steering': None}},
+            {'_meta': {'steering': {'idleBehavior': None}}},
+            {'_meta': {'steering': {'idleBehavior': 'start'}}},
+            {'prompt': []}, {'prompt': [{'type': 'text', 'text': 1}]},
+            {'prompt': [{'type': 'image', 'mimeType': 'image/png', 'data': '!!!!'}]},
+            {'prompt': [{'type': 'resource', 'uri': 'file:///tmp/x'}]},
+        ]
+        for i, params in enumerate(invalid, 3):
+            with self.subTest(params=params):
+                self.assertEqual(self.shared_steer(session_id, i, **params)['error']['code'], -32602)
+        self.assertEqual(self.shared_steer('missing', 99)['error']['code'], -32602)
+        self.assertEqual(turn.steering, [])
+        self.assertEqual(turn.steering_request_ids, set())
+
+    def test_shared_steering_preserves_images_order_and_request_ids(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        turn = session.turn = acp.Turn(2, 'Original')
+        png = bytes.fromhex('89504e470d0a1a0a')
+        image = {'type': 'image', 'mimeType': 'image/png', 'data': base64.b64encode(png).decode()}
+        blocks = [{'type': 'text', 'text': 'First'}, image]
+        for request_id, prompt in [(3, blocks), (3, blocks), (4, [image]), (5, blocks)]:
+            self.assertEqual(self.shared_steer(session_id, request_id, prompt)['result'],
+                             {'outcome': 'injected'})
+        self.assertEqual([text for text, _ in turn.steering], ['First', '', 'First'])
+        self.assertEqual([images[0].data for _, images in turn.steering], [png] * 3)
+        root = session.web = self.fake_web('shared-steering')
+        self.assertTrue(session.collect_steering(root))
+        self.assertEqual(len(root.pending_responses), 3)
+        self.assertTrue(all(r.is_steering for r in root.pending_responses))
+        self.assertEqual(self.shared_steer(session_id, 3, blocks)['result'], {'outcome': 'injected'})
+        self.assertEqual(turn.steering, [])
+
+    def test_shared_steering_completion_and_stop_boundaries(self):
+        session_id = self.new_session()
+        session = self.server.sessions[session_id]
+        turn = session.turn = acp.Turn(2, 'Original')
+        self.assertEqual(self.shared_steer(session_id, 3)['result'], {'outcome': 'injected'})
+        session.finish_turn(turn)
+        self.assertIs(session.turn, turn)
+        self.send_cancel(session_id)
+        self.assertTrue(turn.cancelled)
+        self.assertEqual(turn.steering, [])
+        self.assertEqual(self.shared_steer(session_id, 4)['result'],
+                         {'outcome': 'promptRequired', 'reason': 'noRunningTurn'})
+        session.cancel(None)
+        self.assertIsNone(session.turn)
+        replacement = session.turn = acp.Turn(5, 'Replacement')
+        session.finish_turn(replacement)
+        self.assertEqual(self.shared_steer(session_id, 6)['result'],
+                         {'outcome': 'promptRequired', 'reason': 'noRunningTurn'})
+        self.assertEqual([m['result']['stopReason'] for m in self.messages() if m.get('id') in (2, 5)],
+                         ['cancelled', 'end_turn'])
+        self.assertIsNone(session.turn)
 
     def test_steer_without_active_turn_is_rejected(self):
         session_id = self.new_session()
