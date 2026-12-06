@@ -36,6 +36,9 @@ class FakeLocator:
     def inner_text(self):
         return self.texts[0]
 
+    def all_inner_texts(self):
+        return list(self.texts)
+
     def get_attribute(self, name):
         if name == 'data-message-id':
             return self.message_id
@@ -1402,11 +1405,8 @@ class ChatGPTWebTests(unittest.TestCase):
 
     def test_latest_user_message_excludes_collapsible_toggle_text(self) -> None:
         interface = web.ChatGPTWeb()
-        toggle = mock.Mock()
-        toggle.inner_text.return_value = 'Show more'
         toggles = mock.Mock()
-        toggles.count.return_value = 1
-        toggles.nth.return_value = toggle
+        toggles.all_inner_texts.return_value = ['Show more']
         message = mock.Mock()
         message.get_attribute.return_value = 'tool-user'
         message.inner_text.return_value = 'RESULT\n\nShow more'
@@ -1422,6 +1422,18 @@ class ChatGPTWebTests(unittest.TestCase):
         message.locator.assert_called_once_with(
             'button[data-testid="collapsible-user-message-toggle"]'
         )
+
+    def test_rendered_message_text_does_not_wait_for_disappearing_hover_buttons(self) -> None:
+        message = mock.Mock()
+        message.inner_text.return_value = 'RESULT\nShow less'
+        explicit, fallback = mock.Mock(), mock.Mock()
+        explicit.all_inner_texts.return_value = []
+        fallback.all_inner_texts.return_value = ['Copy', 'Show less']
+        fallback.nth.side_effect = AssertionError('button collection must not be indexed')
+        message.locator.side_effect = [explicit, fallback]
+        self.assertEqual(web.ChatGPTWeb.rendered_message_text(message), 'RESULT')
+        fallback.count.assert_not_called()
+        fallback.nth.assert_not_called()
 
     def test_latest_message_is_assistant_uses_actual_final_conversation_turn(self) -> None:
         interface = web.ChatGPTWeb()

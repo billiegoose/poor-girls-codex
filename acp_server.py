@@ -382,6 +382,11 @@ class AcpSession:
             turn.awaiting_assistant = True
         turn.completion_candidate = None
         self._close_stream_message()
+        # Metadata-only delivery evidence; queue admission is not delivery.
+        running = any(origin is web and not future.done()
+                      for _, origin, _, _, future in self.async_batches)
+        print(f'  [acp] steering submitted to browser; running_tools={running}',
+              file=sys.stderr, flush=True)
 
     def finish_turn(self, turn: Turn, *, error: str | None = None) -> None:
         with self.server.state_lock:

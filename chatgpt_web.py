@@ -1274,10 +1274,14 @@ class ChatGPTWeb:
     def rendered_message_text(message: Any) -> str:
         text = message.inner_text()
         toggles = message.locator('button[data-testid="collapsible-user-message-toggle"]')
-        if toggles.count() == 0:
-            toggles = message.locator('button')
-        for index in range(toggles.count()):
-            toggle_text = toggles.nth(index).inner_text().strip()
+        # Read each collection in one DOM operation. Hover controls can
+        # disappear between count() and nth().inner_text(), which otherwise
+        # blocks the browser worker for Playwright's full locator timeout.
+        toggle_texts = toggles.all_inner_texts()
+        if not toggle_texts:
+            toggle_texts = message.locator('button').all_inner_texts()
+        for label in toggle_texts:
+            toggle_text = label.strip()
             if toggle_text not in {'Show more', 'Show less'}:
                 continue
             stripped = text.rstrip()
