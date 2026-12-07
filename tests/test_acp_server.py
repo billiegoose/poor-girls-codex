@@ -1093,6 +1093,30 @@ class AcpServerTests(unittest.TestCase):
         self.assertEqual(self.messages()[-2]['params']['update']['content']['text'], 'Done')
         self.assertEqual(self.messages()[-1]['result']['stopReason'], 'end_turn')
 
+    def test_settled_steering_prose_is_emitted_while_tool_is_running(self):
+        session = self.server.sessions[self.new_session()]
+        turn = acp.Turn(9, 'Original', user_id='steer-user')
+        session.turn = turn
+        session.web = WebSession('chat-1', 'Project', mock.Mock())
+        interface = mock.Mock()
+        interface.latest_user_message.return_value = ('steer-user', 'Steering')
+        interface.is_generating.return_value = False
+        interface.latest_assistant_snapshot.return_value = AssistantSnapshot('ack-answer', (), text='Acknowledged')
+        interface.valid_request_from_snapshot.return_value = None
+        interface.terminal_response_from_snapshot.return_value = ('Acknowledged', 'ack-fingerprint')
+        interface.final_assistant_blocks.return_value = None
+        with mock.patch.object(session, 'has_outstanding_tools', return_value=True), \
+             mock.patch.object(acp.time, 'monotonic', side_effect=[10.0, 10.4, 10.8]):
+            session.check_completion(interface)
+            session.check_completion(interface)
+            session.check_completion(interface)
+            self.assertIs(session.turn, turn)
+        chunks = [m['params']['update']['content']['text'] for m in self.messages()
+                  if m.get('method') == 'session/update' and m['params']['update']['sessionUpdate'] == 'agent_message_chunk']
+        self.assertEqual(chunks, ['Acknowledged'])
+        self.assertFalse(any(m.get('id') == 9 for m in self.messages()))
+        self.assertIn('ack-answer', turn.finished_stream_message_ids)
+
     def test_acp_completion_tracks_confirmed_tool_result_user_turn(self):
         session_id = self.new_session()
         session = self.server.sessions[session_id]

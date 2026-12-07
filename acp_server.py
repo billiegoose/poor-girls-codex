@@ -1058,7 +1058,10 @@ class AcpSession:
         if turn.user_id is None or interface.is_generating(web) is True:
             turn.completion_candidate = None
             return
-        if self.has_outstanding_tools() or web.pending_responses or web.retire_requested:
+        # A settled plain response to steering can be published while a
+        # local tool still runs. finish_turn independently guards the owning
+        # ACP prompt against premature completion.
+        if web.pending_responses or web.retire_requested:
             turn.completion_candidate = None
             return
         snapshot = interface.latest_assistant_snapshot(web)
