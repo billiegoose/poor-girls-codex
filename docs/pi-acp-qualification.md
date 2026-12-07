@@ -99,9 +99,33 @@ Pi 1.8.0 `core/agent-session.js` explicitly documents `steer()` as delivering af
 
 The public Pi input hook runs before queue admission, but forwarding directly from it without reconciliation risks duplication: Pi assigns the message timestamp afterward, expands commands/templates and normalizes queued images at delivery. It also has independent transcript and queue state. The bridge buffers assistant updates while detached. A supported early-forwarding implementation needs stable identity, exactly-once reconciliation, normalized images, idle fallback and cancellation/session isolation; assistant progress must not falsely finalize the mirror row. No unqualified workaround was applied. Independently investigate PGC's late assistant acknowledgment despite verified early browser submission.
 
-## Stage 3 — T3 native Pi
+## Stage 3 — direct T3 ACP pivot (2026-12-06)
 
-Gate: NOT RUN because Stage 2 failed. After fixing the forwarding boundary, qualify disposable T3 native Pi threads for discovery, mid-tool steering, rendering, follow-up, Stop, resume and accessible desktop/mobile behavior. Request human observation when required. Retain current production integration until qualification passes.
+The user approved replacing the Pi forwarding path with a local T3 patch. Pi qualification remains historical evidence; the daily-use candidate is the existing generic ACP registry adapter, with PGC configured as a local command. No Grok impersonation or intermediary model runtime is required.
+
+T3 source: `pingdotgg/t3code`, base `0dabc2523bd777fbd9244dab04d31d9113d13af4`, local patch commit `d2e1b031313a13b238da5b9081fede77d096a6c8`. Apply `docs/t3-additive-steering.patch` using `git am` on the pinned base. The patch negotiates the advertised shared extension, sets noninterrupting steering capabilities, preserves existing native steering mechanisms, and maps an explicit `promptRequired/noRunningTurn` outcome to T3's existing declined-steer queue. Unexpected outcomes are errors, not successful delivery. The extension is not yet ratified ACP standard behavior.
+
+Live qualification used the actual generic ACP registry runtime and actual PGC/ChatGPT browser connection in an isolated session, with a single 90-second shell command. PGC commit `14bccb5` allows settled acknowledgment prose to stream while a tool remains outstanding, without prematurely completing the prompt.
+
+| ACP wire event | Seconds from initialize |
+| --- | ---: |
+| Tool in progress | 15.946 |
+| `_session/steering` request | 15.982 |
+| `injected` response | 15.983 |
+| `PGC_STEER_ACK` assistant chunk | 23.268 |
+| Original tool completed | 106.229 |
+| `PGC_PROBE_COMPLETE` assistant chunk | 114.615 |
+| Original prompt `end_turn` | 115.238 |
+
+The actual T3 adapter test asserted that the acknowledgment was received before the command completion event and that the original turn completed successfully. No `session/cancel` or replacement prompt appeared. The acknowledgment preceded completion by 82.961 seconds.
+
+Focused validation: 442 PGC regression tests; 61 T3 steering-completion integration tests; 27 provider unit tests; three new adapter regressions covering injected, declined, and unexpected failure; affected provider typechecks; format and lint commit hooks. All passed. The live probe was temporary; the permanent regression tests are included in the patch. The live adapter gate is PASS, not a substitute for desktop/mobile user-interface qualification. Desktop packaging and daily-use trial are separate remaining gates.
+
+T3 upstream contribution policy restricts unsolicited feature PRs. Retain the local patch, gather daily-use evidence, and request maintainer approval before opening any PR. No PR or push was performed.
+
+### Desktop packaging
+
+The pinned T3 source plus local patch built successfully for macOS x86_64 as version 0.1.14 using Node 26.13.1, pnpm 12.14.0, and Rust 1.95.0. Rust 1.75 lacked edition 2024 support; Rust 1.91.1 was below the locked sysinfo 0.39.3 minimum. The successful build selected Rust with `RUSTUP_TOOLCHAIN=1.95.0`, leaving the system default unchanged. The DMG and ZIP are retained under `~/code/pingdotgg/t3code-pgc-artifacts/`. The extracted application is version 0.1.14, with an x86_64 Mach-O executable and successful deep strict code-signature verification. Artifact SHA-256 values: DMG `b2e44573326ef50965e607c351fe04e26df5cf391e325e07f6d14283d6d75e40`; ZIP `3688eafd77fb42c035ce599ff77d3b810dae153c834cc1091f847b572276018e`. Packaging passed; desktop and mobile interaction gates remain outstanding. No installed production application was replaced.
 
 ## Rollback
 
