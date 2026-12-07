@@ -3509,10 +3509,14 @@ class ChatGPTWebTests(unittest.TestCase):
         )
         watcher.sessions = {'a': a, 'b': b}
         watcher.step()
-        self.assertEqual(interface.submit.call_args_list, [
-            mock.call(a, 'RESULT-a\n'),
-            mock.call(b, 'RESULT-b\n'),
-        ])
+        submissions = interface.submit.call_args_list
+        self.assertEqual([call.args[0] for call in submissions], [a, b])
+        texts = [call.args[1] for call in submissions]
+        ids = [web.ChatGPTWeb.delivery_id(text) for text in texts]
+        self.assertTrue(all(ids))
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertEqual([text.partition('\n\n')[2] for text in texts],
+                         ['RESULT-a\n', 'RESULT-b\n'])
         self.assertEqual(a.delivered, 1)
         self.assertEqual(b.delivered, 1)
 
@@ -3905,6 +3909,66 @@ class ChatGPTWebTests(unittest.TestCase):
         self.assertFalse(state.request_pending)
         self.assertIsNotNone(state.terminal_response)
         self.assertIn('officially on the main branch', state.terminal_response[0])
+
+    def test_marked_delivery_recovers_corrupted_nested_json(self) -> None:
+        interface = web.ChatGPTWeb()
+        request = {'session': 'root', 'calls': [
+            {'id': 'add', 'tool': 'run'}, {'id': 'verify', 'tool': 'run'},
+        ]}
+        results = [{'id': call['id'], 'tool': 'run', 'ok': True,
+                    'stdout': json.dumps({'nested': {'url': 'https://example.com/repo'}})}
+                   for call in request['calls']]
+        header = 'PGC delivery ID: ' + 'a' * 32 + '\n\n'
+        clean = '```\n' + json.dumps(results, indent=2) + '\n```'
+        damaged = clean.replace(chr(92) + '"', chr(92) * 2 + '"')
+        damaged = damaged.replace('```', chr(92) + '`' + chr(92) + '`' + chr(92) + '`')
+        damaged = damaged.replace('  ', '&#x20;')
+        self.assertFalse(interface.protocol_tool_result_matches_request(damaged, request))
+        self.assertTrue(interface.protocol_tool_result_matches_request(header + clean, request))
+        def message(id, role, text, **fields):
+            return {'id': id, 'author': {'role': role},
+                    'content': {'content_type': 'text', 'parts': [text]}, **fields}
+        records = [message('previous', 'user', 'Please work'),
+                   message('request', 'assistant', json.dumps(request)),
+                   message('result', 'user', header + damaged),
+                   message('final', 'assistant', 'Done.', recipient='all',
+                           status='finished_successfully', end_turn=True)]
+        expectation = web.TerminalExpectation(header + clean, 'previous')
+        payload = {'current_node': 'final', 'messages': records}
+        self.assertEqual(interface.terminal_response_from_payload(payload, expectation, 'root', lambda _: None),
+                         ('Done.', 'final'))
+        page = FakePage('https://chatgpt.com/c/root',
+                        message_roles=['user', 'assistant', 'user', 'assistant'],
+                        message_role_ids=['previous', 'request', 'result', 'final'],
+                        message_texts=['Please work', json.dumps(request), header + damaged, 'Done.'])
+        session = web.WebSession('root', 'Root', page, terminal_expectation=expectation)
+        self.assertTrue(interface.latest_user_matches_submission(session, header + clean))
+        state = interface.conversation_protocol_state(session, lambda _: None)
+        self.assertFalse(state.request_pending)
+        self.assertEqual(state.terminal_response[0], 'Done.')
+        # A copied marker buried in a code block or a foreign first-line ID
+        # cannot acknowledge this delivery.
+        for bad in ('PGC delivery ID: ' + 'b' * 32 + '\n\n' + damaged,
+                    'Unrelated human text\n' + header + damaged):
+            records[2]['content']['parts'][0] = bad
+            page.message_texts[2] = bad
+            self.assertFalse(interface.latest_user_matches_submission(session, header + clean))
+            self.assertIsNone(interface.terminal_response_from_payload(payload, expectation, 'root', lambda _: None))
+            self.assertTrue(interface.conversation_protocol_state(session, lambda _: None).request_pending)
+        records[2]['content']['parts'][0] = header + damaged
+        page.message_texts[2] = header + damaged
+        self.assertIsNone(interface.terminal_response_from_payload(payload, expectation, 'different', lambda _: None))
+        expectation.user_message_id = 'different-result'
+        self.assertIsNone(interface.terminal_response_from_payload(payload, expectation, 'root', lambda _: None))
+        expectation.user_message_id = None
+        records.insert(3, message('foreign', 'user', 'Another question'))
+        self.assertIsNone(interface.terminal_response_from_payload(payload, expectation, 'root', lambda _: None))
+        records.pop(3)
+        records[-1]['end_turn'] = False
+        self.assertIsNone(interface.terminal_response_from_payload(payload, expectation, 'root', lambda _: None))
+        records[-1]['end_turn'] = True
+        expectation.submitted_text = header + clean.replace('"id": "verify"', '"id": "wrong"')
+        self.assertIsNone(interface.terminal_response_from_payload(payload, expectation, 'root', lambda _: None))
 
     def test_malformed_result_structure_cannot_achieve_completion(self) -> None:
         interface = web.ChatGPTWeb()
@@ -4811,10 +4875,15 @@ class ChatGPTWebTests(unittest.TestCase):
         self.assertTrue(watcher.deliver_session(session, 0.0))
         self.assertEqual(progress.status, '[sent summary]')
         execute.assert_called_once_with({'id': 'x', 'tool': 'status'}, announce=True)
-        self.assertEqual(
-            interface.submit.call_args_list,
-            [mock.call(session, 'FULL\n'), mock.call(session, 'COMPACT\n')],
-        )
+        submissions = interface.submit.call_args_list
+        self.assertEqual([call.args[0] for call in submissions], [session, session])
+        texts = [call.args[1] for call in submissions]
+        delivery_id = web.ChatGPTWeb.delivery_id(texts[0])
+        self.assertIsNotNone(delivery_id)
+        self.assertEqual(web.ChatGPTWeb.delivery_id(texts[1]), delivery_id)
+        self.assertEqual([text.partition('\n\n')[2] for text in texts],
+                         ['FULL\n', 'COMPACT\n'])
+        self.assertEqual(session.terminal_expectation.submitted_text, texts[1])
         self.assertEqual(session.pending_responses, [])
         self.assertEqual(session.delivered, 1)
 

@@ -27,6 +27,7 @@ from typing import Any, Callable, TextIO
 
 import poor_girls_codex as pgc
 from acp_session_store import AcpSessionStore
+from acp_protocol_log import AcpProtocolLog, default_protocol_log_path
 from acp_tool_display import acp_content, display_input, display_name, display_output, display_title
 from chatgpt_web import (
     ChatGPTWeb, DEFAULT_CDP_URL, DEFAULT_SETTLE_SECONDS, THINKING_EFFORTS,
@@ -1041,6 +1042,10 @@ class AcpSession:
                   file=sys.stderr)
             return False
         if result is None or turn.cancelled:
+            if result is None:
+                print(f'  [acp:{self.session_id}] persisted terminal check rejected; '
+                      f'marked_delivery={ChatGPTWeb.delivery_id(web.terminal_expectation.submitted_text) is not None}',
+                      file=sys.stderr)
             return False
         text, message_id = result
         self.finish_dom_response(interface, web, text, message_id, from_transcript=True)
@@ -1179,11 +1184,13 @@ class AcpServer:
         interface_factory: Callable[[str], ChatGPTWeb] = ChatGPTWeb,
         session_store: AcpSessionStore | None = None,
         grok_compat: str | None = None,
+        protocol_log: AcpProtocolLog | None = None,
     ) -> None:
         if grok_compat not in (None, 'probe', 'full-access'):
             raise ValueError('Unknown PGC compatibility mode')
         self.grok_compat = grok_compat
         self.writer = writer
+        self.protocol_log = protocol_log
         self.cdp_url = cdp_url
         self.interface_factory = interface_factory
         self.session_store = session_store if session_store is not None else AcpSessionStore()
@@ -1308,9 +1315,18 @@ class AcpServer:
             raise
 
     def send(self, message: dict[str, Any]) -> None:
+        frame = json.dumps({'jsonrpc': '2.0', **message}, ensure_ascii=False) + '\n'
         with self.write_lock:
-            self.writer.write(json.dumps({'jsonrpc': '2.0', **message}, ensure_ascii=False) + '\n')
-            self.writer.flush()
+            try:
+                self.writer.write(frame)
+                self.writer.flush()
+            except (OSError, ValueError) as exc:
+                if self.protocol_log is not None:
+                    self.protocol_log.record('outbound', message, frame_bytes=len(frame.encode('utf-8')),
+                                             write_error=type(exc).__name__)
+                raise
+            if self.protocol_log is not None:
+                self.protocol_log.record('outbound', message, frame_bytes=len(frame.encode('utf-8')))
 
     def respond(self, request_id: int | str, result: dict[str, Any]) -> None:
         self.send({'id': request_id, 'result': result})
@@ -1863,6 +1879,8 @@ class AcpServer:
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     self.error(None, -32700, 'Parse error')
                     continue
+                if self.protocol_log is not None:
+                    self.protocol_log.record('inbound', message, frame_bytes=len(line) + 1)
                 self.handle(message)
         finally:
             self.stopping.set()
@@ -1883,9 +1901,14 @@ def serve_stdio(*, cdp_url: str = DEFAULT_CDP_URL) -> None:
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop_on_sigterm)
+    protocol_log = None
     try:
+        try:
+            protocol_log = AcpProtocolLog(default_protocol_log_path())
+        except (OSError, ValueError) as exc:
+            print(f'  [acp] protocol log unavailable: {type(exc).__name__}', file=sys.stderr)
         server = AcpServer(writer=wire, cdp_url=cdp_url,
-                           grok_compat=os.environ.get('PGC_GROK_COMPAT'))
+                           grok_compat=os.environ.get('PGC_GROK_COMPAT'), protocol_log=protocol_log)
         restart_fd = os.environ.pop('PGC_ACP_RESTART_FD', None)
         if restart_fd is not None:
             with os.fdopen(int(restart_fd), 'rb') as handoff:
@@ -1893,6 +1916,8 @@ def serve_stdio(*, cdp_url: str = DEFAULT_CDP_URL) -> None:
             server.ensure_worker()
         server.serve(sys.stdin)
     finally:
+        if protocol_log is not None:
+            protocol_log.close()
         signal.signal(signal.SIGTERM, previous_sigterm)
 
 

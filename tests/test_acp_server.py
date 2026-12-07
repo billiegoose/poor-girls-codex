@@ -48,6 +48,37 @@ class AcpServerTests(unittest.TestCase):
         })
         return self.messages()[-1]['result']['sessionId']
 
+    def test_stdio_protocol_log_records_metadata_without_payloads(self):
+        log_path = Path(self.directory.name) / 'protocol.jsonl'
+        env = dict(os.environ, PGC_ACP_LOG_PATH=str(log_path),
+                   PGC_ACP_SESSION_DIR=str(Path(self.directory.name) / 'isolated-sessions'))
+        env.pop('PGC_ACP_RESTART_FD', None)
+        request = {'jsonrpc': '2.0', 'id': 7, 'method': 'initialize',
+                   'params': {'protocolVersion': 1, 'clientInfo': {'name': 'PRIVATE-CLIENT-CONTENT'}}}
+        proc = subprocess.run([sys.executable, str(Path(acp.__file__))],
+                              input=json.dumps(request) + '\n', text=True,
+                              capture_output=True, env=env, timeout=15, check=True)
+        self.assertEqual(json.loads(proc.stdout)['result']['protocolVersion'], 1)
+        contents = log_path.read_text()
+        events = [json.loads(line) for line in contents.splitlines()]
+        self.assertEqual([e['direction'] for e in events], ['inbound', 'outbound'])
+        self.assertEqual(events[0]['method'], 'initialize')
+        self.assertEqual(events[1]['protocolVersion'], 1)
+        self.assertNotIn('PRIVATE-CLIENT-CONTENT', contents)
+        self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
+        from acp_protocol_log import AcpProtocolLog
+        logger = AcpProtocolLog(log_path)
+        self.addCleanup(logger.close)
+        self.server.protocol_log = logger
+        self.server.update('session-1', {'sessionUpdate': 'agent_message_chunk',
+                           'content': {'type': 'text', 'text': 'PRIVATE-ASSISTANT-CONTENT'}})
+        self.server.respond(9, {'stopReason': 'end_turn'})
+        contents = log_path.read_text()
+        events = [json.loads(line) for line in contents.splitlines()]
+        self.assertEqual(events[-2]['sessionUpdate'], 'agent_message_chunk')
+        self.assertEqual(events[-1]['stopReason'], 'end_turn')
+        self.assertNotIn('PRIVATE-ASSISTANT-CONTENT', contents)
+
     def test_negotiates_v1_from_v2_and_allocates_without_browser(self):
         session_id = self.new_session()
         messages = self.messages()
@@ -1170,7 +1201,11 @@ class AcpServerTests(unittest.TestCase):
         session = self.server.sessions[session_id]
         session.turn = acp.Turn(9, 'Question', user_id='stale-prompt')
         session.web = WebSession('chat-1', 'Project', mock.Mock(), stall_started_at=10.0)
-        result = acp.pgc.fenced_result([{'id': 'docs', 'tool': 'run', 'ok': True}])
+        clean_result = acp.pgc.fenced_result([{'id': 'docs', 'tool': 'run', 'ok': True,
+                                               'stdout': json.dumps({'nested': 'value'})}])
+        marker = 'PGC delivery ID: ' + 'c' * 32 + '\n\n'
+        result = marker + clean_result
+        damaged_result = marker + clean_result.replace(chr(92) + chr(34), chr(92) * 2 + chr(34))
         session.web.terminal_expectation = TerminalExpectation(result, 'previous-result')
         request = {'session': session.routing_id, 'calls': [{
             'id': 'docs', 'tool': 'run', 'command': "cat > README.md <<'EOF'\n```sh\nmake\n```\nEOF",
@@ -1185,7 +1220,7 @@ class AcpServerTests(unittest.TestCase):
             message('previous-result', 'user', 'Previous tool result'),
             message('tool-request', 'assistant', 'Updating the docs.\n\n```json\n'
                     + json.dumps(request, indent=2) + '\n```'),
-            message('latest-result', 'user', result),
+            message('latest-result', 'user', damaged_result),
             message('final', 'assistant', answer, status='finished_successfully', end_turn=True),
         ]
         payload = {'current_node': 'final', 'messages': records}

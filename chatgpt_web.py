@@ -5,6 +5,7 @@ import html
 import json
 import random
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -306,6 +307,7 @@ class PendingResponse:
     arms_terminal: bool = True
     images: tuple[ImageAttachment, ...] = ()
     is_steering: bool = False
+    is_tool_result: bool = False
 
     def render(self) -> str:
         return self.fallback if self.compact else self.result
@@ -1026,6 +1028,21 @@ class ChatGPTWeb:
         message = messages.last
         return self.message_id(message), self.rendered_message_text(message)
 
+    @staticmethod
+    def delivery_id(text: str) -> str | None:
+        # The header is outside the fenced result and must be the first line.
+        # Never discover an identity inside arbitrary tool output or prose.
+        first = text.strip().partition('\n')[0].strip()
+        match = re.fullmatch(r'PGC delivery ID: ([0-9a-f]{32})', first)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def submission_text_matches(observed: str, submitted: str) -> bool:
+        expected_id = ChatGPTWeb.delivery_id(submitted)
+        if expected_id is not None:
+            return ChatGPTWeb.delivery_id(observed) == expected_id
+        return ChatGPTWeb.normalize_message_text(observed) == ChatGPTWeb.normalize_message_text(submitted)
+
     def latest_user_matches_submission(self, session: WebSession, submitted_text: str) -> bool:
         """Verify that the latest user turn is our own delivered tool result.
 
@@ -1037,11 +1054,13 @@ class ChatGPTWeb:
         if messages.count() == 0:
             return False
         message = messages.last
-        expected = self.normalize_message_text(submitted_text)
-        if self.normalize_message_text(self.rendered_message_text(message)) == expected:
+        if self.submission_text_matches(self.rendered_message_text(message), submitted_text):
             return True
+        if self.delivery_id(submitted_text) is not None:
+            # A code block is payload, not the outer delivery envelope.
+            return False
         _, sources = self.json_candidates_for_message(message)
-        return any(self.normalize_message_text(source) == expected for source in sources)
+        return any(self.submission_text_matches(source, submitted_text) for source in sources)
 
     def terminal_response_from_payload(
         self, payload: dict[str, Any], expectation: TerminalExpectation,
@@ -1090,8 +1109,12 @@ class ChatGPTWeb:
             return None
         request = candidate[1]
         result_text, _ = conversation_raw_text(result)
-        if not all(self.protocol_tool_result_matches_request(source, request)
-                   for source in (expectation.submitted_text, result_text)):
+        if not self.protocol_tool_result_matches_request(expectation.submitted_text, request):
+            return None
+        if self.delivery_id(expectation.submitted_text) is not None:
+            if not self.submission_text_matches(result_text, expectation.submitted_text):
+                return None
+        elif not self.protocol_tool_result_matches_request(result_text, request):
             return None
 
         snapshot = AssistantSnapshot(message_id, tuple(self.json_candidates_from_text(text)), text)
@@ -1231,6 +1254,8 @@ class ChatGPTWeb:
         )
 
         stripped = text.strip()
+        if self.delivery_id(stripped) is not None:
+            stripped = stripped.partition('\n')[2].strip()
         if stripped.startswith("Poor Girl's Codex delivery error: the full tool results were too large for ChatGPT."):
             for index, call in enumerate(calls):
                 if not isinstance(call, dict):
@@ -1356,8 +1381,20 @@ class ChatGPTWeb:
                 record = records[index]
                 if record['role'] != 'user':
                     continue
+                expectation = session.terminal_expectation
                 matched = self.protocol_tool_result_matches_request(record['text'], latest_request[1])
-                if not matched:
+                if (expectation is not None and self.delivery_id(expectation.submitted_text) is not None):
+                    # Only a locally issued envelope can acknowledge damaged JSON.
+                    previous_user = next((r for r in reversed(records[:index]) if r['role'] == 'user'), None)
+                    matched = bool(
+                        previous_user is not None
+                        and previous_user['message_id'] == expectation.previous_user_message_id
+                        and record['message_id'] is not None
+                        and (expectation.user_message_id is None or record['message_id'] == expectation.user_message_id)
+                        and self.submission_text_matches(record['text'], expectation.submitted_text)
+                        and self.protocol_tool_result_matches_request(expectation.submitted_text, latest_request[1])
+                    )
+                elif not matched:
                     # ChatGPT collapses long user messages with a visible ellipsis,
                     # but the complete tool-result JSON remains in the code block.
                     # Read it without expanding or modifying the user's page.
@@ -2450,7 +2487,7 @@ class WebSessionWatcher:
         if expectation.user_message_id is None:
             if message_id == expectation.previous_user_message_id:
                 return
-            if message_id is None or self.interface.normalize_message_text(text) != self.interface.normalize_message_text(expectation.submitted_text):
+            if message_id is None or not ChatGPTWeb.submission_text_matches(text, expectation.submitted_text):
                 session.terminal_expectation = None
                 return
             expectation.user_message_id = message_id
@@ -2874,6 +2911,7 @@ class WebSessionWatcher:
                 fallback=self.too_long_fallback(request, result),
                 progress=response_progress,
                 images=tuple(image_attachments),
+                is_tool_result=True,
             )
         )
         response_progress.set_status('[pending]')
@@ -2983,6 +3021,11 @@ class WebSessionWatcher:
         rendered = '\n'.join(
             response.render().rstrip('\n') for response in selected
         ) + ('' if steered and len(selected) == 1 else '\n')
+        # The identifier belongs to this submitted batch, not to an individual
+        # tool call. It contains no user data and stays outside the JSON fence.
+        delivery_header = ('PGC delivery ID: ' + secrets.token_hex(16) + '\n\n'
+                           if any(response.is_tool_result for response in selected) else '')
+        rendered = delivery_header + rendered
         submitted_text = rendered
         images = tuple(image for response in selected for image in response.images)
 
@@ -2998,7 +3041,7 @@ class WebSessionWatcher:
             for response in selected:
                 response.compact = True
                 response.set_status('Message too large [retry with summary]')
-            fallback = '\n'.join(
+            fallback = delivery_header + '\n'.join(
                 response.fallback.rstrip('\n') for response in selected
             ) + ('' if steered and len(selected) == 1 else '\n')
             try:
@@ -3065,8 +3108,7 @@ class WebSessionWatcher:
             message_id is not None
             and message_id != expected.previous_user_message_id
             and isinstance(text, str)
-            and ChatGPTWeb.normalize_message_text(text)
-            == ChatGPTWeb.normalize_message_text(expected.submitted_text)
+            and ChatGPTWeb.submission_text_matches(text, expected.submitted_text)
         )
 
     def rate_limit_remaining(self) -> float:

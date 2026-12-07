@@ -27,6 +27,12 @@ ACP clients receive `configOptions` from `session/new` and can change the value 
 
 The response contains the complete updated `configOptions`. Supported values are `instant`, `medium`, and `high`.
 
+## Tool-result delivery and diagnostics
+
+PGC prefixes each tool-result submission with a random 128-bit `PGC delivery ID` on its own line outside the JSON fence. ChatGPT can rewrite Markdown, hyperlinks, and escapes in tool output. Live acknowledgement and persisted completion recovery therefore match the locally issued identifier rather than requiring the delivered JSON to round-trip byte-for-byte. Recovery still checks the preceding user message, routing session, original locally submitted result identities, active conversation branch, and terminal assistant status. Unmarked historical results retain the legacy checks. A fresh process that has lost its in-memory delivery expectation does not trust a marker on its own; an unresolved conversation remains blocked from unsafe replay. The in-process exec restart retains active expectations in its private handoff.
+
+ACP stdio records metadata-only JSONL at `~/Library/Logs/poor-girls-codex/acp-protocol.jsonl` on macOS, or `$XDG_STATE_HOME/poor-girls-codex/acp-protocol.jsonl` (default `~/.local/state`) elsewhere. Set `PGC_ACP_LOG_PATH` to an absolute path to override. The owner-only file contains frame directions, timestamps, IDs, update types, stop reasons, byte counts, and write-failure types, not prompts, assistant text, tool arguments or result bodies. A flushed outbound frame does not prove client receipt. Logging is best-effort; a log-open failure does not prevent ACP startup. The log is append-only; rotate or remove it as needed. Persisted completion rejection also emits a metadata-only diagnostic to stderr.
+
 ## Implementation and limitations
 
 The root agent can call the standalone `restart {}` tool to load changed Python code without restarting T3 or interrupting its ACP connection. As in watch mode, subagents cannot request a restart. PGC waits until ChatGPT visibly acknowledges the tool result and pending deliveries across **all** ACP sessions have drained. A running local tool finishes before replacement; requests and cancellations arriving during the handoff remain queued.

@@ -59,7 +59,7 @@ class AcpProtocolLog:
         if write_error is not None:
             event['writeErrorType'] = write_error
         if isinstance(message, dict):
-            if 'id' in message:
+            if isinstance(message.get('id'), (str, int)) and not isinstance(message.get('id'), bool):
                 event['id'] = message['id']
             method = message.get('method')
             if isinstance(method, str):
