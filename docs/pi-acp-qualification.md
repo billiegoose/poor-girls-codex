@@ -127,6 +127,19 @@ T3 upstream contribution policy restricts unsolicited feature PRs. Retain the lo
 
 The pinned T3 source plus local patch built successfully for macOS x86_64 as version 0.1.14 using Node 26.13.1, pnpm 12.14.0, and Rust 1.95.0. Rust 1.75 lacked edition 2024 support; Rust 1.91.1 was below the locked sysinfo 0.39.3 minimum. The successful build selected Rust with `RUSTUP_TOOLCHAIN=1.95.0`, leaving the system default unchanged. The DMG and ZIP are retained under `~/code/pingdotgg/t3code-pgc-artifacts/`. The extracted application is version 0.1.14, with an x86_64 Mach-O executable and successful deep strict code-signature verification. Artifact SHA-256 values: DMG `b2e44573326ef50965e607c351fe04e26df5cf391e325e07f6d14283d6d75e40`; ZIP `3688eafd77fb42c035ce599ff77d3b810dae153c834cc1091f847b572276018e`. Packaging passed; desktop and mobile interaction gates remain outstanding. No installed production application was replaced.
 
+### Isolated desktop trial
+
+An additional local-only T3 commit `16fee2c843` honors an explicit APPDATA directory on macOS. Five desktop environment/profile tests passed, and the rebuilt x86_64 application passed deep strict code-signature verification. Keep this change separate from any proposed upstream steering PR.
+
+Launch with `open "$HOME/code/pingdotgg/t3code-pgc-artifacts/Launch Patched T3.command"`. The launcher sets T3CODE_HOME, APPDATA and T3CODE_DISABLE_AUTO_UPDATE; PGC session storage is also separate. The preconfigured local ACP provider points to the qualified PGC worktree. Do not delete that worktree during the trial without updating the provider executable path.
+
+Isolated build artifact SHA-256 values:
+
+- DMG: `37a4173ff9436967eaa9b52830198f2c101b6ef9cc8d46146289a036c7e64c64`
+- ZIP: `843021930b85a5c19c75e0d5e2a768258bf714f417db9b97cb450e0890abdc0e`
+
+Desktop launch, actual UI steering and mobile interaction are not yet qualified. Neither the installed T3 application nor its production data has been replaced.
+
 ## Rollback
 
 No production T3 configuration was changed. Discard isolated Pi configuration and disposable sessions without changing the ordinary Pi agent directory. If the requested global Pi upgrade must be undone, use `npm install -g @earendil-works/pi-coding-agent@1.6.1` (not executed). Revert the implementation commits through normal Git review if necessary. No push or merge performed. Raw temporary traces are not committed; this report contains sanitized evidence.
