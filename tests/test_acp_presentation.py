@@ -458,6 +458,19 @@ class AcpStreamingTests(unittest.TestCase):
                          'Checking now.\n\nTool completed.\n\nFinal answer.')
         self.assertNotIn(request, self.session.turn.streamed_markdown)
 
+    def test_malformed_closing_fence_is_not_streamed_as_tool_prose(self):
+        request = {'session': self.session.routing_id, 'tool': 'status', 'id': 'inspect'}
+        source = json.dumps(request) + '\n``` PGC'
+        before = self.block('<p>Checking.</p>')
+        code = self.block('<pre><code class="language-json">' + source + '</code></pre>')
+        after = self.block('<p>Done.</p>')
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.final_assistant_blocks.return_value = {
+            'id': 'tool', 'blocks': [before, code, after],
+        }
+        self.assertEqual(self.session.tool_prose_blocks(interface, self.session.web, 'tool', request),
+                         ([before], [after]))
+
     def test_validated_batches_preserve_prose_when_tool_result_is_collapsed(self):
         parser = ChatGPTWeb()
         interface = mock.Mock(spec=ChatGPTWeb)

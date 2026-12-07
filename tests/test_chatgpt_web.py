@@ -1228,6 +1228,36 @@ class ChatGPTWebTests(unittest.TestCase):
         self.assertTrue(interface.is_generating(session))
         page.get_by_role.assert_called_once_with('button', name='Stop answering', exact=True)
 
+    def test_tool_request_tolerates_trailing_text_on_closing_fence(self) -> None:
+        interface = web.ChatGPTWeb()
+        request = {'session': 'root', 'id': 'x', 'tool': 'run',
+                   'script': 'echo "```json"\necho "```"'}
+        source = json.dumps(request, ensure_ascii=False)
+        validate = mock.Mock()
+        for suffix in ('', ' sos', '0', 'text', ' GHS?', ' 가나다라마바사', ' PGC'):
+            with self.subTest(suffix=suffix):
+                rendered = source + '\n```' + suffix
+                text = '```json\n' + rendered
+                candidate = interface.valid_request_from_text(text, validate, message_id='m1')
+                self.assertIsNotNone(candidate)
+                self.assertEqual(candidate[:2], (source, request))
+                session = web.WebSession('a', 'A', FakePage('https://chatgpt.com/c/a',
+                    code=[rendered], message_id='m1'))
+                self.assertEqual(interface.valid_request(session, validate), candidate)
+                self.assertIsNone(interface.invalid_json_candidate(session))
+
+    def test_closing_fence_tolerance_preserves_json_validation(self) -> None:
+        interface = web.ChatGPTWeb()
+        for source in ('{"id":"x","tool":"status",}\n``` sos',
+                       '{"id":"x","tool":"status"} garbage',
+                       '{"id":"x","tool":"status"}\n{"tool":"status"}\n``` sos'):
+            with self.subTest(source=source):
+                session = web.WebSession('a', 'A', FakePage('https://chatgpt.com/c/a', code=[source]))
+                self.assertIsNone(interface.valid_request(session, lambda request: None))
+                self.assertIsNotNone(interface.invalid_json_candidate(session))
+        self.assertEqual(interface.json_candidates_from_text('````json\n{"tool":"status"}\n``` sos'), [])
+        self.assertEqual(interface.json_candidates_from_text('~~~json\n{"tool":"status"}\n~~~ sos'), ['{"tool":"status"}'])
+
     def test_fingerprint_includes_assistant_message_identity(self) -> None:
         interface = web.ChatGPTWeb()
         source = '{"id":"same","tool":"status"}'

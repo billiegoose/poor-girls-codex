@@ -544,7 +544,7 @@ class AcpSession:
 
         def matches(source: str) -> bool:
             try:
-                return json.loads(source) == request
+                return json.loads(ChatGPTWeb.strip_json_closing_fence(source)) == request
             except ValueError:
                 return False
 

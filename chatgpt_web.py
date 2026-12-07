@@ -40,8 +40,8 @@ CHROME_CDP_RETRY_SECONDS = 0.25
 DEFAULT_SETTLE_SECONDS = 0.35
 DEFAULT_POLL_SECONDS = 1.0
 MARKDOWN_CODE_FENCE = re.compile(
-    r'^[ \t]{0,3}(?P<fence>(?P<marker>[\x60~])(?P=marker){2,})[^\n]*\n'
-    r'(?P<body>.*?)^[ \t]{0,3}(?P=fence)(?P=marker)*[ \t]*\r?$',
+    r'^[ \t]{0,3}(?P<fence>(?P<marker>[\x60~])(?P=marker){2,})(?!(?P=marker))[^\n]*\n'
+    r'(?P<body>.*?)^[ \t]{0,3}(?P=fence)(?P=marker)*[^\n]*$',
     flags=re.MULTILINE | re.DOTALL,
 )
 CHATGPT_URL = 'https' + '://chatgpt.com/'
@@ -748,6 +748,23 @@ class ChatGPTWeb:
         return page.locator(new_selector)
 
     @staticmethod
+    def strip_json_closing_fence(source: str) -> str:
+        """Recover a JSON payload when a malformed closing fence renders as code."""
+        source = source.strip()
+        if not source.startswith(('{', '[')):
+            return source
+        fence = re.search(r'(?m)^[ \t]{0,3}(?:`{3,}|~{3,})[^\n]*$', source)
+        if fence is not None:
+            payload = source[:fence.start()].rstrip()
+            try:
+                json.loads(payload)
+            except ValueError:
+                pass
+            else:
+                return payload
+        return source
+
+    @staticmethod
     def json_candidates_for_message(message: Any) -> tuple[str | None, list[str]]:
         message_id = ChatGPTWeb.message_id(message)
         candidates: list[str] = []
@@ -755,14 +772,14 @@ class ChatGPTWeb:
         for index in range(code.count()):
             text = code.nth(index).inner_text().strip()
             if text:
-                candidates.append(text)
+                candidates.append(ChatGPTWeb.strip_json_closing_fence(text))
         if candidates:
             return message_id, candidates
         pre = message.locator('pre')
         for index in range(pre.count()):
             text = pre.nth(index).inner_text().strip()
             if text:
-                candidates.append(text)
+                candidates.append(ChatGPTWeb.strip_json_closing_fence(text))
         if not candidates:
             code_blocks = message.locator('[data-markdown-copy="code-block"]')
             for index in range(code_blocks.count()):
@@ -770,7 +787,7 @@ class ChatGPTWeb:
                 if text.lower().startswith('json\n'):
                     text = text.split('\n', 1)[1].strip()
                 if text:
-                    candidates.append(text)
+                    candidates.append(ChatGPTWeb.strip_json_closing_fence(text))
         if not candidates:
             candidates.extend(
                 ChatGPTWeb.json_candidates_from_text(
@@ -878,7 +895,8 @@ class ChatGPTWeb:
     @staticmethod
     def json_candidates_from_text(text: str) -> list[str]:
         # Inline backticks can be part of a JSON string containing Markdown.
-        # A closing fence must be on its own line and at least as long as the opener.
+        # A closing fence must start on a new line and be at least as long as
+        # the opener, but tolerate accidental trailing characters.
         candidates = [
             match['body'].replace('\u00a0', ' ').strip()
             for match in MARKDOWN_CODE_FENCE.finditer(text)
@@ -890,7 +908,7 @@ class ChatGPTWeb:
         if stripped.lower().startswith('json\n'):
             stripped = stripped.split('\n', 1)[1].strip()
         if stripped.startswith(('{', '[')):
-            return [stripped]
+            return [ChatGPTWeb.strip_json_closing_fence(stripped)]
         return []
 
     def valid_request_from_text(
