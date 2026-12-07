@@ -138,7 +138,44 @@ Isolated build artifact SHA-256 values:
 - DMG: `37a4173ff9436967eaa9b52830198f2c101b6ef9cc8d46146289a036c7e64c64`
 - ZIP: `843021930b85a5c19c75e0d5e2a768258bf714f417db9b97cb450e0890abdc0e`
 
-Desktop launch, actual UI steering and mobile interaction are not yet qualified. Neither the installed T3 application nor its production data has been replaced.
+Desktop launch and actual desktop interaction passed. Mobile interaction remains unqualified. Neither the installed T3 application nor its production data has been replaced.
+
+### Native desktop qualification (2026-12-06/07)
+
+The isolated launcher successfully started after unsetting inherited `ELECTRON_RUN_AS_NODE`. The user confirmed PGC provider selection, text steering during an active command, and explicit Stop followed by recovery. Native desktop automation then exercised image attachment, image steering, normal original-turn completion, navigation away from and back to the thread, and exact nonce recall.
+
+Automation used official agent-desktop 1.4.0 x86_64 macOS release binaries, SHA-256 verified against the published archive digest `4ebddfbb7f0bb46d6ae08a46f30a02a14943cef0a6bbdefcc5aa9508018c59f6`. Both Accessibility and Screen Recording were already granted. Headed mode was explicitly authorized for opening native menus. The file picker required semantic selection after scrolling; physical selection could not verify sheet ownership. The exploratory CDP instance encountered a Keychain prompt and was terminated separately, without replacing or terminating the production or trial application. No Keychain credential was supplied to automation.
+
+| Desktop check | Result |
+| --- | --- |
+| Provider selection | PASS, user observed |
+| Text steering during active command | PASS, user observed and persisted message audit |
+| Explicit Stop and recovery | PASS, user observed and persisted recovery message |
+| Native PNG attachment | PASS, attachment preview and image type observed |
+| Image steering during active command | PASS, model correctly identified red PNG |
+| Original command and turn completion | PASS, persisted command and assistant completion events |
+| Reopen thread through UI and recall nonce | PASS, exact ORCHID-817 response |
+| Message duplication | PASS for observed markers; one persisted message per expected role and marker |
+| Fresh process restart/resume through desktop | Not tested by the navigation-away/back probe |
+| Mobile UI | Not qualified |
+| Multi-day daily use | Pending user trial |
+
+Persisted T3 event timestamps (UTC, 2026-12-07):
+
+| Event | Time |
+| --- | --- |
+| Original command running | 05:11:23.263 |
+| Image steering user message persisted | 05:12:45.549 |
+| Red PGC_IMAGE_ACK assistant item running | 05:12:56.736 |
+| Original command completed | 05:14:23.624 |
+| Original assistant item completed | 05:14:33.563 |
+| Nonce recall assistant item completed | 05:18:25.761 |
+
+The acknowledgment appeared 86.888 seconds before original command completion. The same assistant message identity was updated with the final completion rather than duplicated. Distinct persisted message counts were one per user/assistant role for the text steering, Stop recovery and image acknowledgment markers, one per role for original completion, and one per role for the nonce. The audit is reproducible with `python3 docs/desktop-qualification-audit.py "$HOME/code/pingdotgg/t3code-pgc-artifacts/trial-home/userdata/statev2.sqlite"`. It opens the database read-only and reports only qualification markers and timings. The audit does not claim exactly-once delivery for arbitrary future messages.
+
+The exploratory accessibility helper is retained locally under `desktop-qualification/desktop-probe.py` in the artifact directory. The successful UI interactions were performed incrementally; this helper is not a fully validated unattended end-to-end suite. Initial failures included an incorrect selector (`Steer` rather than `Steer message`) and an idle assertion that incorrectly required an enabled Submit button with an empty composer. These were automation errors, not product failures. The native picker and composer were independently re-observed after actions. Raw accessibility snapshots containing unrelated filenames are not committed.
+
+The patched desktop is suitable for the requested daily-use trial, subject to the remaining gates above. Keep the PGC worktree referenced by the trial provider configuration until a durable replacement is configured. Rollback is to close the patched trial and use the untouched installed application. No upstream PR is authorized yet.
 
 ## Rollback
 
