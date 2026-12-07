@@ -199,8 +199,8 @@ class OriginalMarkdownTests(unittest.TestCase):
 class ToolDisplayTests(unittest.TestCase):
     def test_command_names_and_titles(self):
         cases = [
-            ({'tool': 'run', 'command': ['git', 'status', '--short']}, 'git', 'git status --short'),
-            ({'tool': 'run', 'command': 'python -m unittest'}, 'python', 'python -m unittest'),
+            ({'tool': 'run', 'script': 'git status --short'}, 'bash', 'bash: git status --short'),
+            ({'tool': 'run', 'script': 'python -m unittest'}, 'bash', 'bash: python -m unittest'),
             ({'tool': 'run', 'script': 'echo hello\nexit 0'}, 'bash', 'bash: echo hello'),
         ]
         for call, name, title in cases:
@@ -261,7 +261,7 @@ class AcpPresentationTests(unittest.TestCase):
     def test_batched_tools_have_distinct_output_and_skipped_call_is_failed(self):
         calls = [
             {'tool': 'status', 'id': 'first'},
-            {'tool': 'run', 'id': 'second', 'command': ['printf', 'hello']},
+            {'tool': 'run', 'id': 'second', 'script': 'printf hello'},
             {'tool': 'read', 'id': 'not-run', 'path': 'skipped.txt'},
         ]
         request = {'session': self.session.routing_id, 'calls': calls}
@@ -288,7 +288,7 @@ class AcpPresentationTests(unittest.TestCase):
 
     def test_nonzero_command_exit_is_failed_even_if_transport_ok(self):
         call = {'session': self.session.routing_id, 'tool': 'run',
-                'id': 'failed', 'command': ['false']}
+                'id': 'failed', 'script': 'false'}
         result = {'tool': 'run', 'id': 'failed', 'ok': True, 'exit_code': 1,
                   'stdout': '', 'stderr': ''}
         with mock.patch.object(acp.pgc, 'execute_web_session_request', return_value=result):
@@ -444,7 +444,7 @@ class AcpStreamingTests(unittest.TestCase):
         self.assertEqual(self.session.turn.finished_stream_message_ids, {'first'})
 
     def test_json_tool_request_between_prose_and_resumed_answer_is_never_emitted(self):
-        request = '{"session":"acp-123","tool":"run","command":"true"}'
+        request = '{"session":"acp-123","tool":"run","script":"true"}'
         code = self.block('<pre><code class="language-json">' + request + '</code></pre>')
         self.session.stream_blocks('before-tool', [
             self.block('<p>Checking now.</p>'), code])

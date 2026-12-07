@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -390,37 +389,18 @@ def tool_write(call: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_run(call: dict[str, Any]) -> dict[str, Any]:
-    command = call.get("command")
-    script = call.get("script")
+    if "command" in call:
+        raise ToolError('run no longer accepts "command"; use "script" (Bash)')
+    script = require(call, "script")
+    if not isinstance(script, str):
+        raise ToolError("script must be a string")
 
-    if (command is None) == (script is None):
-        raise ToolError("provide exactly one of command or script")
-
-    timeout = timeout_seconds(call)
-    cwd = call.get("cwd")
-    env = call.get("env")
-
-    if command is not None:
-        if isinstance(command, str):
-            argv = shlex.split(command)
-        elif isinstance(command, list):
-            argv = [str(x) for x in command]
-        else:
-            raise ToolError("command must be a string or array")
-
-        result = run_process(
-            argv,
-            cwd=cwd,
-            timeout=timeout,
-            env=env,
-        )
-    else:
-        result = run_process(
-            [*BASH_SCRIPT_ARGV, str(script)],
-            cwd=cwd,
-            timeout=timeout,
-            env=env,
-        )
+    result = run_process(
+        [*BASH_SCRIPT_ARGV, script],
+        cwd=call.get("cwd"),
+        timeout=timeout_seconds(call),
+        env=call.get("env"),
+    )
 
     max_bytes = int(call.get("max_bytes", DEFAULT_MAX_BYTES))
 
@@ -541,8 +521,8 @@ Available tools:
   write  {path, content, overwrite?, expected_sha256?, mkdirs?}
          Create or replace a UTF-8 file. Refuses overwriting by default.
 
-  run    {command | script, cwd?, timeout_seconds?, env?, max_bytes?}
-         Execute a command. "command" accepts a string or argv array without a shell; "script" explicitly executes Bash. A subprocess nonzero exit is represented by ok=true with its exit_code; ok=false means the tool invocation itself failed.
+  run    {script, cwd?, timeout_seconds?, env?, max_bytes?}
+         Execute a Bash script with pipefail enabled, including single commands. A subprocess nonzero exit is represented by ok=true with its exit_code; ok=false means the tool invocation itself failed.
 
 Every call should have a unique descriptive id. Batch results preserve those ids.
 

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import shlex
-from pathlib import Path
 from typing import Any
 
 from toolcall_lib import BASH_SCRIPT_ARGV
@@ -17,36 +16,18 @@ def _short(text: str, limit: int = 130) -> str:
 
 
 def display_name(call: dict[str, Any]) -> str:
-    """Use actual executable names, not the generic `run` tool label."""
+    """Identify Bash execution and the other harness tools."""
     tool = call.get('tool', 'unknown')
-    if tool != 'run':
-        return str(tool)
-    if call.get('script') is not None:
-        return BASH_SCRIPT_ARGV[0]
-    command = call.get('command')
-    if isinstance(command, list) and command:
-        return Path(str(command[0])).name
-    if isinstance(command, str):
-        try:
-            args = shlex.split(command)
-            if args:
-                return Path(args[0]).name
-        except ValueError:
-            pass
-    return 'command'
+    return BASH_SCRIPT_ARGV[0] if tool == 'run' else str(tool)
 
 
 def display_title(call: dict[str, Any], index: int) -> str:
     name = display_name(call)
     if call.get('tool') == 'run':
-        if call.get('script') is not None:
-            script = str(call['script'])
-            first = next((line.strip() for line in script.splitlines() if line.strip()), '')
-            return f'bash: {_short(first)}' if first else 'bash'
-        command = call.get('command', '')
-        if isinstance(command, list):
-            command = shlex.join(map(str, command))
-        return _short(str(command)) or name
+        script = call.get('script')
+        first = next((line.strip() for line in script.splitlines() if line.strip()), '') \
+            if isinstance(script, str) else ''
+        return f'bash: {_short(first)}' if first else 'bash'
     if name == 'status':
         return 'Git status'
     if name == 'diff':
@@ -60,16 +41,14 @@ def display_title(call: dict[str, Any], index: int) -> str:
 def display_input(call: dict[str, Any]) -> dict[str, Any]:
     # Avoid accidentally displaying environment secrets or entire source-file
     # replacements in the ACP activity pane. The harness still receives them.
-    keys = ('command', 'script', 'cwd', 'timeout_seconds') if call.get('tool') == 'run' else (
+    keys = ('script', 'cwd', 'timeout_seconds') if call.get('tool') == 'run' else (
         'path', 'pattern', 'paths', 'start', 'end', 'depth', 'staged', 'cwd'
     )
     result = {key: call[key] for key in keys if key in call}
-    if call.get('tool') == 'run':
-        script = call.get('script')
-        command = call.get('command')
-        if command is None and script is not None:
-            # ACP clients such as T3 look for a command even for Bash scripts.
-            result['command'] = shlex.join([*BASH_SCRIPT_ARGV, str(script)])
+    if call.get('tool') == 'run' and isinstance(call.get('script'), str):
+        # ACP clients such as T3 require a display command for shell scripts.
+        # This is presentation metadata, not an accepted harness input field.
+        result['command'] = shlex.join([*BASH_SCRIPT_ARGV, call['script']])
     return result
 
 

@@ -88,7 +88,7 @@ The harness currently exposes these tools:
 | `diff`   | Read Git diffs                                         |
 | `edit`   | Perform exact, optionally SHA-guarded textual edits    |
 | `write`  | Create or replace files                                |
-| `run`    | Execute commands or Bash scripts with captured output  |
+| `run`    | Execute Bash scripts with captured output              |
 
 Requests may be single calls, arrays of calls, or batches of the form:
 
@@ -105,14 +105,14 @@ Requests may be single calls, arrays of calls, or batches of the form:
     {
       "id": "tests",
       "tool": "run",
-      "command": ["uv", "run", "python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
+      "script": "uv run python -m unittest discover -s tests -p 'test_*.py'"
     }
   ],
   "stop_on_error": true
 }
 ```
 
-Every result carries the original call ID, tool name, success state, and tool-specific output.
+Every result carries the original call ID, tool name, success state, and tool-specific output. The `run` tool takes a Bash `script` string (even for a single command) and enables `pipefail`. The former `command` field is no longer accepted.
 
 ## Why this is interesting
 

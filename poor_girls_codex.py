@@ -253,7 +253,8 @@ Available tools:
 - diff {paths?,staged?,cwd? (only to change directories),max_bytes?}
 - edit {path,old,new,expected_sha256?,replace_all?}
 - write {path,content,overwrite?,expected_sha256?,mkdirs?}
-- run {command|script,cwd? (only to change directories),timeout_seconds?,env?,max_bytes?}
+- run {script,cwd? (only to change directories),timeout_seconds?,env?,max_bytes?}
+  Execute a Bash script with pipefail enabled; use script even for single commands.
 
 A single call may be a JSON object. Multiple calls should use {"calls":[...]}. Every call should have a short descriptive "id". To stop later calls when one fails, put "stop_on_error": true on that individual call. Top-level "stop_on_error" is deprecated.
 

@@ -1208,7 +1208,7 @@ class AcpServerTests(unittest.TestCase):
         damaged_result = marker + clean_result.replace(chr(92) + chr(34), chr(92) * 2 + chr(34))
         session.web.terminal_expectation = TerminalExpectation(result, 'previous-result')
         request = {'session': session.routing_id, 'calls': [{
-            'id': 'docs', 'tool': 'run', 'command': "cat > README.md <<'EOF'\n```sh\nmake\n```\nEOF",
+            'id': 'docs', 'tool': 'run', 'script': "cat > README.md <<'EOF'\n```sh\nmake\n```\nEOF",
         }]}
         answer = '# Complete\n\nThe experiment passed.'
 
