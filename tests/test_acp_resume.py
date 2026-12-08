@@ -97,6 +97,7 @@ class AcpResumeTests(unittest.TestCase):
         browser2.open_conversation.assert_called_once_with(
             'original-chat-id', should_abort=mock.ANY,
             on_login_required=recovered.notify_login_required,
+            retain_temporary_limit=True, resume_startup=None,
         )
         browser2.create_root_conversation.assert_not_called()
         browser2.submit.assert_called_once_with(reopened, 'Continue', images=images)

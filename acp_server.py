@@ -13,6 +13,7 @@ import json
 import os
 import pickle
 import queue
+import random
 import secrets
 import select
 import signal
@@ -32,7 +33,8 @@ from acp_tool_display import acp_content, display_input, display_name, display_o
 from chatgpt_web import (
     ChatGPTWeb, DEFAULT_CDP_URL, DEFAULT_SETTLE_SECONDS, THINKING_EFFORTS,
     IMAGE_MIME_TYPES, MARKDOWN_CODE_FENCE, MAX_IMAGE_BYTES, MAX_IMAGE_BATCH_BYTES,
-    AssistantSnapshot, ChatGPTPageError, ImageAttachment,
+    AssistantSnapshot, ChatGPTPageError, ConversationStartup, ImageAttachment,
+    STALL_RELOAD_MIN_SECONDS, STALL_RELOAD_MAX_SECONDS,
     WebSession, WebSessionWatcher, image_attachment_from_bytes, raw_assistant_markdown,
 )
 
@@ -113,6 +115,10 @@ class Turn:
     started: bool = True
     awaiting_assistant: bool = False
     cancellation_reported: bool = False
+    startup_pending: bool = False
+    temporary_limit_retry_at: float | None = None
+    temporary_limit_started_at: float | None = None
+    uncertain_start_submission: str | None = None
     steering: list[tuple[str, tuple[ImageAttachment, ...]]] = field(default_factory=list)
     steering_request_ids: set[int | str] = field(default_factory=set)
 
@@ -138,6 +144,7 @@ class AcpSession:
         self.close_request_ids: list[int | str] = []
         self.thinking_effort = thinking_effort
         self.restart_webs: list[WebSession] | None = None
+        self.startup_page: ConversationStartup | None = None
         # Browser-thread-owned: queued/running batches retain their originating turn.
         self.async_batches: list[tuple[Turn, WebSession, Any, list[ImageAttachment], Future]] = []
 
@@ -844,6 +851,91 @@ class AcpSession:
             print(f'  [acp:{self.session_id}] reopened ChatGPT conversation {web.conversation_id}',
                   file=sys.stderr)
 
+    def defer_temporary_limit(self, exc: ChatGPTPageError, *, startup: bool = False) -> None:
+        turn = self.turn
+        if turn is None or turn.cancelled:
+            return
+        if exc.startup is not None:
+            self.startup_page = exc.startup
+        turn.startup_pending = startup
+        turn.completion_candidate = None
+        if turn.temporary_limit_started_at is None:
+            turn.temporary_limit_started_at = time.monotonic()
+            print(f'  [acp:{self.session_id}] warning: {exc} Keeping ACP turn open.',
+                  file=sys.stderr, flush=True)
+        if turn.temporary_limit_retry_at is None:
+            self.schedule_temporary_limit_retry(turn)
+
+    def schedule_temporary_limit_retry(self, turn: Turn) -> None:
+        delay = random.uniform(STALL_RELOAD_MIN_SECONDS, STALL_RELOAD_MAX_SECONDS)
+        turn.temporary_limit_retry_at = time.monotonic() + delay
+        print(f'  [acp:{self.session_id}] temporary chat-load limit; retry in {delay:g}s',
+              file=sys.stderr, flush=True)
+
+    def temporary_limit_ready(self, interface: ChatGPTWeb) -> bool:
+        """Worker-only, nonblocking cooldown; never replace or resend a turn."""
+        turn = self.turn
+        if turn is None or turn.temporary_limit_retry_at is None:
+            return True
+        if time.monotonic() < turn.temporary_limit_retry_at:
+            return False
+        remaining = interface.rate_limit_remaining()
+        if isinstance(remaining, (int, float)) and remaining > 0:
+            turn.temporary_limit_retry_at = time.monotonic() + remaining
+            return False
+        # Schedule before navigation so even a failed reload is paced.
+        self.schedule_temporary_limit_retry(turn)
+        page = self.startup_page.page if self.startup_page is not None else (
+            self.web.page if self.web is not None else None)
+        if self.startup_page is not None and self.startup_page.submitted and page.is_closed() is True:
+            self.discard_startup_page()
+            self.finish_turn(turn, error='ChatGPT startup tab closed after Send; cannot safely replay prompt')
+            return False
+        try:
+            if page is not None and page.is_closed() is not True:
+                interface.reload_session(self.web if self.web is not None and self.web.page is page
+                                         else WebSession('', 'starting chat', page))
+                interface.raise_for_page_error(page)
+            elif self.startup_page is not None:
+                self.startup_page = None
+        except ChatGPTPageError as exc:
+            if not exc.is_temporary_limit:
+                raise
+            return False
+        except Exception as exc:
+            print(f'  [acp:{self.session_id}] temporary-limit reload warning: {exc}',
+                  file=sys.stderr, flush=True)
+            return False
+        turn.temporary_limit_retry_at = None
+        return True
+
+    def clear_temporary_limit(self) -> None:
+        turn = self.turn
+        if turn is None or turn.temporary_limit_started_at is None:
+            return
+        now = time.monotonic()
+        # A provider outage is not a failed tool-result delivery. Pause its
+        # one-hour deadline for the duration of the outage.
+        for web in self.owned_webs():
+            if web.delivery_failure_started_at is not None:
+                web.delivery_failure_started_at += max(
+                    0.0, now - max(turn.temporary_limit_started_at, web.delivery_failure_started_at)
+                )
+        if self.web is not None:
+            WebSessionWatcher.note_forward_progress(self.web, now)
+        turn.temporary_limit_retry_at = None
+        turn.temporary_limit_started_at = None
+        print(f'  [acp:{self.session_id}] temporary chat-load limit cleared; resuming ACP turn',
+              file=sys.stderr, flush=True)
+
+    def discard_startup_page(self) -> None:
+        startup, self.startup_page = self.startup_page, None
+        if startup is not None:
+            try:
+                startup.page.close()
+            except Exception as exc:
+                print(f'  [acp:{self.session_id}] startup tab cleanup warning: {exc}', file=sys.stderr)
+
     def notify_login_required(self, message: str) -> None:
         self.turn_update(self.turn, {
             'sessionUpdate': 'agent_message_chunk',
@@ -876,7 +968,9 @@ class AcpSession:
             web = interface.open_conversation(
                 self.conversation_id, should_abort=should_abort,
                 on_login_required=self.notify_login_required,
+                retain_temporary_limit=True, resume_startup=self.startup_page,
             )
+            self.startup_page = None
             if web.conversation_id != self.conversation_id:
                 try:
                     web.page.close()
@@ -918,7 +1012,9 @@ class AcpSession:
                 images=images,
                 should_abort=should_abort,
                 on_login_required=self.notify_login_required,
+                retain_temporary_limit=True, resume_startup=self.startup_page,
             )
+            self.startup_page = None
             self.web = web
             self.conversation_id = web.conversation_id
             self.server.persist_session(self)
@@ -926,8 +1022,9 @@ class AcpSession:
             self.watcher.bind_routing_session(web, self.routing_id)
             self.watcher.note_forward_progress(web, time.monotonic())
         else:
+            interface.raise_for_page_error(self.web.page)
             deadline = time.monotonic() + 30.0
-            while interface.is_generating(self.web):
+            while turn.uncertain_start_submission is None and interface.is_generating(self.web):
                 if should_abort():
                     return
                 if time.monotonic() >= deadline:
@@ -937,7 +1034,8 @@ class AcpSession:
             if should_abort():
                 return
             latest = interface.latest_user_message(self.web)
-            turn.previous_user_id = latest[0] if latest else None
+            if turn.uncertain_start_submission is None:
+                turn.previous_user_id = latest[0] if latest else None
             self.web.terminal_expectation = None
             turn.awaiting_assistant = True
             pending = list(self.web.pending_responses)
@@ -946,16 +1044,30 @@ class AcpSession:
                                   + '\n'.join(response.render().rstrip('\n') for response in pending)
                                   + '\n\n[Replacement user instruction]\n' + browser_prompt)
                 images = tuple(image for response in pending for image in response.images) + images
-            if images:
-                interface.submit(self.web, browser_prompt, images=images)
+            if turn.uncertain_start_submission is not None:
+                if not (isinstance(latest, tuple) and latest[0] is not None
+                        and latest[0] != turn.previous_user_id
+                        and interface.latest_user_matches_submission(self.web, turn.uncertain_start_submission) is True):
+                    raise RuntimeError('ChatGPT Send could not be verified after temporary limit; refusing to replay prompt')
+                turn.uncertain_start_submission = None
             else:
-                interface.submit(self.web, browser_prompt)
+                try:
+                    if images:
+                        interface.submit(self.web, browser_prompt, images=images)
+                    else:
+                        interface.submit(self.web, browser_prompt)
+                except ChatGPTPageError as exc:
+                    if exc.submission_uncertain:
+                        turn.uncertain_start_submission = browser_prompt
+                    raise
             for response in pending:
                 response.set_status('[sent with replacement prompt]')
             self.web.pending_responses.clear()
             self.web.last_submitted_responses.clear()
             self.watcher.note_forward_progress(self.web, time.monotonic())
         self.interrupted_prompt = None
+        turn.startup_pending = False
+        self.clear_temporary_limit()
 
     def complete(self, text: str) -> None:
         """Legacy plain-text completion when no matching DOM snapshot is available."""
@@ -1104,6 +1216,7 @@ class AcpSession:
         turn = self.turn
         if turn is None or not turn.cancelled or self.has_outstanding_tools():
             return
+        self.discard_startup_page()
         if self.web is None and self.conversation_id is None and not self.closing:
             original = strip_pull_request_linking(turn.prompt)
             self.interrupted_prompt = '\n\n'.join(filter(None, (self.interrupted_prompt, original)))
@@ -1145,6 +1258,7 @@ class AcpSession:
         Do not close a page that the user navigated away from its original
         ChatGPT conversation. Do not touch other browser pages or contexts.
         """
+        self.discard_startup_page()
         owned = self.owned_webs()
         seen_pages: set[int] = set()
         failures: list[str] = []
@@ -1249,7 +1363,11 @@ class AcpServer:
 
     def restart_ready(self) -> bool:
         """No live tool work can cross an exec handoff."""
-        if not self.browser_calls.empty() or any(s.has_outstanding_tools() for s in list(self.sessions.values())):
+        if not self.browser_calls.empty() or any(
+            s.has_outstanding_tools() or s.startup_page is not None
+            or (s.turn is not None and s.turn.startup_pending)
+            for s in list(self.sessions.values())
+        ):
             return False
         watchers = [s.watcher for s in list(self.sessions.values()) if s.watcher is not None]
         requested = [w for w in watchers if w.restart_session is not None]
@@ -1690,6 +1808,34 @@ class AcpServer:
             session.web.page = None
             session.web.cdp_session = None
 
+    def start_session_turn(self, session: AcpSession, interface: ChatGPTWeb, turn: Turn) -> None:
+        first_start = session.web is None
+        try:
+            self.ensure_browser_connection(interface)
+            session.recover_browser_pages(interface)
+            self.in_workspace(session, lambda: session.start(interface))
+        except Exception as exc:
+            self.invalidate_closed_root(session, exc)
+            if session.turn is not turn:
+                return
+            if turn.cancelled or session.closing or self.stopping.is_set():
+                if isinstance(exc, ChatGPTPageError) and exc.startup is not None:
+                    session.startup_page = exc.startup
+                session.cancel(interface)
+                session.discard_startup_page()
+                return
+            if isinstance(exc, ChatGPTPageError) and exc.is_temporary_limit:
+                session.defer_temporary_limit(exc, startup=True)
+                return
+            if first_start and session.web is not None:
+                try:
+                    session.close_owned_tabs()
+                except Exception as cleanup_exc:
+                    print(f'  [acp] failed-start cleanup error: {cleanup_exc}', file=sys.stderr)
+            session.discard_startup_page()
+            session.finish_turn(turn, error=str(exc) if isinstance(exc, ChatGPTPageError)
+                                else f'ChatGPT browser: {exc}')
+
     def worker_loop(self) -> None:
         interface: ChatGPTWeb | None = None
         try:
@@ -1743,33 +1889,19 @@ class AcpServer:
                                 if turn is None or turn.cancelled or turn.started:
                                     continue
                                 turn.started = True
-                            first_start = session.web is None
                             try:
                                 if interface is None:
                                     candidate = self.interface_factory(self.cdp_url)
                                     candidate.connect()
                                     interface = candidate
-                                self.ensure_browser_connection(interface)
-                                session.recover_browser_pages(interface)
-                                self.in_workspace(session, lambda: session.start(interface))
                             except Exception as exc:
-                                self.invalidate_closed_root(session, exc)
-                                if first_start and session.web is not None:
-                                    try:
-                                        session.close_owned_tabs()
-                                    except Exception as cleanup_exc:
-                                        print(f'  [acp] failed-start cleanup error: {cleanup_exc}', file=sys.stderr)
-                                if session.turn is not None and (
-                                    session.turn.cancelled or session.closing or self.stopping.is_set()
-                                ):
-                                    session.cancel(interface)
-                                elif session.turn is not None:
-                                    message = str(exc) if isinstance(exc, ChatGPTPageError) else f'ChatGPT browser: {exc}'
-                                    session.finish_turn(turn, error=message)
+                                session.finish_turn(turn, error=f'ChatGPT browser: {exc}')
+                                continue
+                            self.start_session_turn(session, interface, turn)
                 if interface is None:
                     continue
                 for session in list(self.sessions.values()):
-                    if session.closing or session.turn is None or session.watcher is None:
+                    if session.closing or session.turn is None:
                         continue
                     if session.turn.cancelled:
                         session.cancel(interface)
@@ -1777,9 +1909,29 @@ class AcpServer:
                     if not session.turn.started:
                         continue
                     try:
+                        turn = session.turn
+                        if (turn.temporary_limit_retry_at is not None
+                                and time.monotonic() >= turn.temporary_limit_retry_at
+                                and session.startup_page is None):
+                            try:
+                                self.ensure_browser_connection(interface)
+                            except Exception as exc:
+                                session.schedule_temporary_limit_retry(turn)
+                                print(f'  [acp:{session.session_id}] temporary-limit reconnect warning: {exc}',
+                                      file=sys.stderr, flush=True)
+                                continue
+                        if not session.temporary_limit_ready(interface):
+                            continue
+                        if turn.startup_pending:
+                            self.start_session_turn(session, interface, turn)
+                            continue
+                        if session.watcher is None:
+                            continue
                         try:
                             self.ensure_browser_connection(interface)
                             session.recover_browser_pages(interface)
+                        except ChatGPTPageError:
+                            raise
                         except Exception as exc:
                             # Preserve claims and completed tool results. A later
                             # explicit prompt can try to reattach again. Do not
@@ -1792,12 +1944,11 @@ class AcpServer:
                                     ]
                                 session.finish_turn(session.turn, error=f'ChatGPT browser recovery: {exc}')
                             continue
-                        # An explicit page-load failure is not a transient
-                        # Playwright error. Stop scanning the blocked root, but
-                        # allow already dispatched tools to finish and retain
-                        # their results for a subsequent prompt.
+                        # A blocked page cannot safely be scanned or receive
+                        # tool results. Keep the ACP request and all queues.
                         if session.web is not None:
                             interface.raise_for_page_error(session.web.page)
+                        session.clear_temporary_limit()
                         session.sync_thinking_effort()
                         if session.recover_completion(interface):
                             continue
@@ -1809,6 +1960,9 @@ class AcpServer:
                                 session.check_completion(interface)
                         self.in_workspace(session, step)
                     except ChatGPTPageError as exc:
+                        if exc.is_temporary_limit and session.turn is not None:
+                            session.defer_temporary_limit(exc, startup=session.turn.startup_pending)
+                            continue
                         if not session.has_outstanding_tools() and session.turn is not None:
                             if session.web is not None:
                                 session.web.pending_responses = [

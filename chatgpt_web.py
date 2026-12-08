@@ -235,6 +235,22 @@ class DeliveryFailureTimeout(RuntimeError):
 class ChatGPTPageError(RuntimeError):
     """A blocking error explicitly displayed by the ChatGPT interface."""
 
+    @property
+    def is_temporary_limit(self) -> bool:
+        return str(self).strip().lower().startswith(
+            'a temporary limit is preventing this chat from loading.'
+        )
+
+    # The final Send operation may have reached the browser before raising.
+    submission_uncertain = False
+    startup: ConversationStartup | None = None
+
+
+@dataclass
+class ConversationStartup:
+    page: Any
+    submitted: bool = False
+
 
 # Restrict detection to blocking conversation-loading errors outside the
 # transcript. Ordinary assistant prose, quoted errors and historical message
@@ -1778,7 +1794,15 @@ class ChatGPTWeb:
         # ChatGPT can leave the enabled send button perpetually "unstable" in a
         # background tab, so invoke the DOM click directly instead of requiring
         # foreground-tab actionability.
-        button.last.evaluate('element => element.click()')
+        try:
+            button.last.evaluate('element => element.click()')
+        except Exception:
+            try:
+                self.raise_for_page_error(session.page)
+            except ChatGPTPageError as exc:
+                exc.submission_uncertain = True
+                raise
+            raise
 
     def wait_for_started_conversation(
         self,
@@ -1857,22 +1881,31 @@ class ChatGPTWeb:
         on_login_required: Callable[[str], None] = announce_chatgpt_login,
         thinking_effort: str | None = None,
         images: tuple[ImageAttachment, ...] = (),
+        retain_temporary_limit: bool = False,
+        resume_startup: ConversationStartup | None = None,
     ) -> WebSession:
-        page = context.new_page()
+        startup = resume_startup or ConversationStartup(context.new_page())
+        page = startup.page
         self.instrument_conversations_responses(page)
         cdp_session = self.emulate_active_page(page) if emulate_active else None
         try:
-            self._open_chat_page(
-                page, CHATGPT_URL, should_abort=should_abort, on_login_required=on_login_required,
-            )
-            pending = WebSession(
-                '', label or 'new chat', page, cdp_session=cdp_session,
-                thinking_effort=thinking_effort,
-            )
-            if images:
-                self.submit(pending, prompt, images=images)
-            else:
-                self.submit(pending, prompt)
+            if not startup.submitted:
+                self._open_chat_page(
+                    page, CHATGPT_URL, should_abort=should_abort, on_login_required=on_login_required,
+                )
+                pending = WebSession(
+                    '', label or 'new chat', page, cdp_session=cdp_session,
+                    thinking_effort=thinking_effort,
+                )
+                try:
+                    if images:
+                        self.submit(pending, prompt, images=images)
+                    else:
+                        self.submit(pending, prompt)
+                except ChatGPTPageError as exc:
+                    startup.submitted = exc.submission_uncertain
+                    raise
+                startup.submitted = True
             # ChatGPT may stay at /c/local-chatgpt:... while saving the first
             # turn. Wait for a persistent ID and assistant activity together.
             # ACP can cancel this longer readiness window between polls.
@@ -1885,12 +1918,17 @@ class ChatGPTWeb:
                 cdp_session=cdp_session,
                 thinking_effort=thinking_effort,
             )
-        except (Exception, KeyboardInterrupt):
+        except (Exception, KeyboardInterrupt) as exc:
             if cdp_session is not None:
                 try:
                     cdp_session.detach()
                 except Exception:
                     pass
+            if (retain_temporary_limit and isinstance(exc, ChatGPTPageError)
+                    and exc.is_temporary_limit):
+                # Never discard a tab whose initial Send may have succeeded.
+                exc.startup = startup
+                raise
             page.close()
             raise
 
@@ -1914,6 +1952,8 @@ class ChatGPTWeb:
         on_login_required: Callable[[str], None] = announce_chatgpt_login,
         thinking_effort: str | None = None,
         images: tuple[ImageAttachment, ...] = (),
+        retain_temporary_limit: bool = False,
+        resume_startup: ConversationStartup | None = None,
     ) -> WebSession:
         if self._browser is None:
             raise RuntimeError('chatgpt-web is not connected')
@@ -1925,18 +1965,22 @@ class ChatGPTWeb:
             on_login_required=on_login_required,
             thinking_effort=thinking_effort,
             images=images,
+            retain_temporary_limit=retain_temporary_limit, resume_startup=resume_startup,
         )
 
     def open_conversation(
         self, conversation_id: str, *, should_abort: Callable[[], bool] | None = None,
         on_login_required: Callable[[str], None] = announce_chatgpt_login,
+        retain_temporary_limit: bool = False,
+        resume_startup: ConversationStartup | None = None,
     ) -> WebSession:
         if self._browser is None:
             raise RuntimeError('chatgpt-web is not connected')
         contexts = self._browser.contexts
         if not contexts:
             raise RuntimeError('connected Chrome browser has no usable context')
-        page = contexts[0].new_page()
+        startup = resume_startup or ConversationStartup(contexts[0].new_page())
+        page = startup.page
         self.instrument_conversations_responses(page)
         try:
             self._open_chat_page(
@@ -1949,7 +1993,11 @@ class ChatGPTWeb:
                     f'expected ChatGPT conversation {conversation_id}, opened {actual_id}'
                 )
             return WebSession(actual_id, label, page)
-        except (Exception, KeyboardInterrupt):
+        except (Exception, KeyboardInterrupt) as exc:
+            if (retain_temporary_limit and isinstance(exc, ChatGPTPageError)
+                    and exc.is_temporary_limit):
+                exc.startup = startup
+                raise
             page.close()
             raise
 
