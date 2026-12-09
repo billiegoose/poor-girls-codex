@@ -118,6 +118,7 @@ class Turn:
     startup_pending: bool = False
     temporary_limit_retry_at: float | None = None
     temporary_limit_started_at: float | None = None
+    temporary_limit_attempt: int = 0
     uncertain_start_submission: str | None = None
     steering: list[tuple[str, tuple[ImageAttachment, ...]]] = field(default_factory=list)
     steering_request_ids: set[int | str] = field(default_factory=set)
@@ -403,6 +404,7 @@ class AcpSession:
             if error is None and (turn.steering or self.has_outstanding_tools()
                                   or (self.web is not None and self.web.pending_responses)):
                 return
+            self.log_temporary_limit(turn, 'ended', outcome='end_turn' if error is None else 'error')
             self.turn = None
             if error is None:
                 self.server.respond(turn.request_id, {'stopReason': 'end_turn'})
@@ -416,6 +418,7 @@ class AcpSession:
             if turn is None or turn.cancellation_reported:
                 return False
             turn.cancelled = True
+            self.log_temporary_limit(turn, 'ended', outcome='cancelled')
             turn.steering.clear()
             turn.cancellation_reported = True
             if self.next_turn is turn:
@@ -851,6 +854,21 @@ class AcpSession:
             print(f'  [acp:{self.session_id}] reopened ChatGPT conversation {web.conversation_id}',
                   file=sys.stderr)
 
+    def log_temporary_limit(
+        self, turn: Turn, event: str, *, retry_delay_seconds: float | None = None,
+        outcome: str | None = None, error_type: str | None = None,
+    ) -> None:
+        logger = self.server.protocol_log
+        if logger is None or turn.temporary_limit_started_at is None:
+            return
+        logger.record_temporary_limit(
+            event, session_id=self.session_id, request_id=turn.request_id,
+            phase='startup' if turn.startup_pending else 'active',
+            attempt=turn.temporary_limit_attempt,
+            elapsed_seconds=max(0.0, time.monotonic() - turn.temporary_limit_started_at),
+            retry_delay_seconds=retry_delay_seconds, outcome=outcome, error_type=error_type,
+        )
+
     def defer_temporary_limit(self, exc: ChatGPTPageError, *, startup: bool = False) -> None:
         turn = self.turn
         if turn is None or turn.cancelled:
@@ -861,6 +879,8 @@ class AcpSession:
         turn.completion_candidate = None
         if turn.temporary_limit_started_at is None:
             turn.temporary_limit_started_at = time.monotonic()
+            turn.temporary_limit_attempt = 0
+            self.log_temporary_limit(turn, 'detected')
             print(f'  [acp:{self.session_id}] warning: {exc} Keeping ACP turn open.',
                   file=sys.stderr, flush=True)
         if turn.temporary_limit_retry_at is None:
@@ -869,6 +889,7 @@ class AcpSession:
     def schedule_temporary_limit_retry(self, turn: Turn) -> None:
         delay = random.uniform(STALL_RELOAD_MIN_SECONDS, STALL_RELOAD_MAX_SECONDS)
         turn.temporary_limit_retry_at = time.monotonic() + delay
+        self.log_temporary_limit(turn, 'retry_scheduled', retry_delay_seconds=delay)
         print(f'  [acp:{self.session_id}] temporary chat-load limit; retry in {delay:g}s',
               file=sys.stderr, flush=True)
 
@@ -882,27 +903,39 @@ class AcpSession:
         remaining = interface.rate_limit_remaining()
         if isinstance(remaining, (int, float)) and remaining > 0:
             turn.temporary_limit_retry_at = time.monotonic() + remaining
+            self.log_temporary_limit(turn, 'retry_deferred', retry_delay_seconds=remaining,
+                                     outcome='provider_cooldown')
             return False
         # Schedule before navigation so even a failed reload is paced.
         self.schedule_temporary_limit_retry(turn)
         page = self.startup_page.page if self.startup_page is not None else (
             self.web.page if self.web is not None else None)
         if self.startup_page is not None and self.startup_page.submitted and page.is_closed() is True:
+            self.log_temporary_limit(turn, 'retry_result', outcome='startup_tab_lost')
             self.discard_startup_page()
             self.finish_turn(turn, error='ChatGPT startup tab closed after Send; cannot safely replay prompt')
             return False
         try:
             if page is not None and page.is_closed() is not True:
+                turn.temporary_limit_attempt += 1
+                self.log_temporary_limit(turn, 'reload_attempt')
                 interface.reload_session(self.web if self.web is not None and self.web.page is page
                                          else WebSession('', 'starting chat', page))
                 interface.raise_for_page_error(page)
-            elif self.startup_page is not None:
-                self.startup_page = None
+                self.log_temporary_limit(turn, 'retry_result', outcome='page_clear')
+            else:
+                if self.startup_page is not None:
+                    self.startup_page = None
+                self.log_temporary_limit(turn, 'retry_result', outcome='no_live_page')
         except ChatGPTPageError as exc:
+            self.log_temporary_limit(turn, 'retry_result',
+                                     outcome='still_blocked' if exc.is_temporary_limit else 'page_error')
             if not exc.is_temporary_limit:
                 raise
             return False
         except Exception as exc:
+            self.log_temporary_limit(turn, 'retry_result', outcome='reload_error',
+                                     error_type=type(exc).__name__)
             print(f'  [acp:{self.session_id}] temporary-limit reload warning: {exc}',
                   file=sys.stderr, flush=True)
             return False
@@ -923,6 +956,7 @@ class AcpSession:
                 )
         if self.web is not None:
             WebSessionWatcher.note_forward_progress(self.web, now)
+        self.log_temporary_limit(turn, 'recovered')
         turn.temporary_limit_retry_at = None
         turn.temporary_limit_started_at = None
         print(f'  [acp:{self.session_id}] temporary chat-load limit cleared; resuming ACP turn',
@@ -1066,8 +1100,8 @@ class AcpSession:
             self.web.last_submitted_responses.clear()
             self.watcher.note_forward_progress(self.web, time.monotonic())
         self.interrupted_prompt = None
-        turn.startup_pending = False
         self.clear_temporary_limit()
+        turn.startup_pending = False
 
     def complete(self, text: str) -> None:
         """Legacy plain-text completion when no matching DOM snapshot is available."""
@@ -1916,6 +1950,8 @@ class AcpServer:
                             try:
                                 self.ensure_browser_connection(interface)
                             except Exception as exc:
+                                session.log_temporary_limit(turn, 'retry_result', outcome='reconnect_error',
+                                                            error_type=type(exc).__name__)
                                 session.schedule_temporary_limit_retry(turn)
                                 print(f'  [acp:{session.session_id}] temporary-limit reconnect warning: {exc}',
                                       file=sys.stderr, flush=True)
