@@ -31,7 +31,7 @@ SEND_RETRY_INITIAL_SECONDS = 0.25
 SEND_RETRY_MAX_SECONDS = 8.0
 MESSAGE_TOO_LONG_TEXT = "The message you submitted was too long, please edit it and resubmit."
 LOCAL_TOOLS = {"read", "find", "tree", "status", "diff", "edit", "write", "run"}
-WEB_ORCHESTRATION_TOOLS = {"subagent", "handoff", "restart", "attach_image", "camera"}
+WEB_ORCHESTRATION_TOOLS = {"subagent", "handoff", "restart", "attach_image", "camera", "queue_status"}
 SUPPORTED_TOOLS = LOCAL_TOOLS | WEB_ORCHESTRATION_TOOLS
 SESSION_DIR = ".pgc"
 SESSION_FILE = os.path.join(SESSION_DIR, "session")
@@ -452,6 +452,10 @@ def web_bootstrap_prompt(session_id: str, *, role: str) -> str:
         "- subagent {name,prompt} - create a fresh ChatGPT subagent conversation; "
         "name may contain letters, digits, '-' and '_', and must start with a letter or digit."
     )
+    additional_tools += (
+        "\n- queue_status {} - inspect the ACP session tree's tool queue, live command output and "
+        "result delivery. Use as a standalone call; available in ACP mode only."
+    )
     if role == 'root':
         additional_tools += (
             "\n- restart {} - replace the running PGC process with freshly loaded code "
@@ -647,8 +651,8 @@ def validate_request(request: Any, *, supported_tools: set[str] = LOCAL_TOOLS) -
         tool = call.get("tool")
         if tool not in supported_tools:
             raise ValueError(f"call {index} has unsupported tool {tool!r}")
-        if tool == "restart" and len(calls) != 1:
-            raise ValueError("restart must be a standalone tool call")
+        if tool in {"restart", "queue_status"} and len(calls) != 1:
+            raise ValueError(f"{tool} must be a standalone tool call")
         if tool == "attach_image":
             path = call.get("path")
             if not isinstance(path, str) or not path.strip():

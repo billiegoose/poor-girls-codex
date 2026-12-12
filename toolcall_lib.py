@@ -7,8 +7,12 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
+
+# Set only in the isolated ACP tool interpreter, never in command environments.
+PROCESS_TELEMETRY_DIR: Path | None = None
 
 
 DEFAULT_MAX_BYTES = 200_000
@@ -74,6 +78,8 @@ def run_process(
         process_env.update({str(k): str(v) for k, v in env.items()})
 
     try:
+        if PROCESS_TELEMETRY_DIR is not None:
+            return monitored_process(argv, stdin=stdin, cwd=cwd, timeout=timeout, env=process_env)
         proc = subprocess.run(
             argv,
             input=stdin,
@@ -96,6 +102,64 @@ def run_process(
         "stdout": proc.stdout,
         "stderr": proc.stderr,
     }
+
+
+def monitored_process(argv: list[str], *, stdin: str | None, cwd: str | None,
+                      timeout: int, env: dict[str, str]) -> dict[str, Any]:
+    """Preserve pipe capture and timeouts while publishing bounded live tails.
+
+    communicate() can be retried after TimeoutExpired without losing output.
+    Only the child interpreter touches its private diagnostic files.
+    """
+    root = PROCESS_TELEMETRY_DIR
+    assert root is not None
+
+    def write_atomic(name: str, data: bytes) -> None:
+        temporary = root / (name + '.tmp')
+        try:
+            temporary.write_bytes(data)
+            temporary.replace(root / name)
+        except OSError:
+            # Diagnostics must not change the command's outcome.
+            pass
+
+    with subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else None,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, cwd=cwd, env=env) as proc:
+        def report(active: bool) -> None:
+            write_atomic('process.json', json.dumps({'pid': proc.pid, 'role': 'command',
+                         'executable': Path(argv[0]).name, 'timeout_seconds': timeout,
+                         'active': active}).encode())
+
+        def publish(stdout: bytes | str | None, stderr: bytes | str | None) -> None:
+            for name, value in [('stdout', stdout), ('stderr', stderr)]:
+                if isinstance(value, bytes):
+                    value = value[-2048:].decode(proc.encoding, errors='replace')
+                write_atomic(name, (value or '')[-1024:].encode('utf-8')[-1024:])
+
+        deadline = time.monotonic() + timeout
+        try:
+            report(True)
+            pending_input = stdin
+            while True:
+                try:
+                    stdout, stderr = proc.communicate(input=pending_input,
+                        timeout=max(0, min(0.5, deadline - time.monotonic())))
+                    publish(stdout, stderr)
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    pending_input = None
+                    publish(exc.output, exc.stderr)
+                    report(proc.poll() is None)
+                    if time.monotonic() >= deadline:
+                        raise
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            report(False)
+        return {'exit_code': proc.returncode, 'stdout': stdout, 'stderr': stderr}
 
 
 def require(call: dict[str, Any], key: str) -> Any:
