@@ -102,6 +102,8 @@ class Turn:
     streamed_blocks: list[str] = field(default_factory=list)
     streamed_message_id: str | None = None
     streamed_markdown: str = ''
+    emitted_message_id: str | None = None
+    stream_wire_id: str | None = None
     stream_disabled: bool = False
     # A single ACP turn can contain several assistant messages separated by tools.
     # These cursors are per message, never a turn-wide prohibition on streaming.
@@ -480,16 +482,25 @@ class AcpSession:
         turn.awaiting_assistant = False
         return True
 
-    def _emit_markdown(self, markdown: str) -> None:
+    def _emit_markdown(self, markdown: str, *, message_id: str | None = None,
+                       continuation: bool = False) -> None:
         turn = self.turn
         if turn is None or not markdown:
             return
-        delta = ('\n\n' if turn.streamed_markdown else '') + markdown
+        # ACP clients use messageId to distinguish text segments within one
+        # prompt, including the assistant response after a native steer.
+        wire_id = (turn.stream_wire_id if message_id in (None, turn.streamed_message_id) else None) or message_id or turn.streamed_message_id or ('pgc-' + secrets.token_hex(16))
+        same_message = turn.emitted_message_id == wire_id
+        delta = ('' if continuation or not same_message else '\n\n') + markdown
         self.turn_update(turn, {
             'sessionUpdate': 'agent_message_chunk',
+            'messageId': wire_id,
             'content': {'type': 'text', 'text': delta},
         })
-        turn.streamed_markdown += delta
+        # Retain the existing turn-wide Markdown diagnostic independently of
+        # the per-message wire formatting.
+        turn.streamed_markdown += ('' if continuation or not turn.streamed_markdown else '\n\n') + markdown
+        turn.emitted_message_id = wire_id
 
     def _close_stream_message(self) -> None:
         """Flush its last *safe* block, then allow another assistant message.
@@ -504,6 +515,7 @@ class AcpSession:
         self.stream_blocks(message_id, turn.streamed_snapshot_blocks, final=True)
         turn.finished_stream_message_ids.add(message_id)
         turn.streamed_message_id = None
+        turn.stream_wire_id = None
         turn.streamed_blocks = []
         turn.streamed_snapshot_blocks = []
         turn.streamed_observed_text = ''
@@ -530,6 +542,7 @@ class AcpSession:
             return
         if turn.streamed_message_id is None:
             turn.streamed_message_id = message_id
+            turn.stream_wire_id = message_id
         converted = [(html_to_markdown(block['html']) or str(block.get('text') or '')).strip()
                      for block in blocks]
         turn.streamed_snapshot_blocks = [dict(block) for block in blocks]
@@ -651,6 +664,8 @@ class AcpSession:
         turn.pending_tool_prose = None
         blocks = self.tool_prose_blocks(interface, web, message_id, request)
         if blocks is not None:
+            if turn.streamed_message_id == message_id:
+                turn.stream_wire_id = message_id + ":after-tool"
             self.stream_blocks(message_id, blocks[0] + blocks[1], final=True)
         if turn.streamed_message_id == message_id:
             self._close_stream_message()
@@ -683,7 +698,7 @@ class AcpSession:
             fallback = (html_to_markdown(final_html) if final_html else '') or text
             if message_id is None or turn.streamed_message_id != message_id:
                 self._close_stream_message()
-                self._emit_markdown(fallback)
+                self._emit_markdown(fallback, message_id=message_id)
             else:
                 # Preserve already emitted blocks; append only the missing tail
                 # when a full final Markdown reconstruction has the same prefix.
@@ -691,11 +706,7 @@ class AcpSession:
                 if prefix and fallback.startswith(prefix):
                     suffix = fallback[len(prefix):]
                     if suffix:
-                        self.turn_update(turn, {
-                            'sessionUpdate': 'agent_message_chunk',
-                            'content': {'type': 'text', 'text': suffix},
-                        })
-                        turn.streamed_markdown += suffix
+                        self._emit_markdown(suffix, message_id=message_id, continuation=True)
                 elif not prefix:
                     self._emit_markdown(fallback)
                 elif fallback != prefix:
@@ -724,6 +735,7 @@ class AcpSession:
             # withheld, possibly stale DOM tail after publishing that text.
             turn.finished_stream_message_ids.add(message_id)
             turn.streamed_message_id = None
+            turn.stream_wire_id = None
             turn.streamed_blocks.clear()
             turn.streamed_snapshot_blocks.clear()
             turn.streamed_observed_text = ''

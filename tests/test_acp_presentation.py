@@ -429,7 +429,24 @@ class AcpStreamingTests(unittest.TestCase):
         self.assertFalse(self.session.turn.stream_disabled)
         self.assertEqual(self.session.turn.streamed_message_id, 'a2')
         self.assertEqual([u['content']['text'] for u in self.updates()],
-                         ['## Ready', '\n\nPassed', '\n\nAnother'])
+                         ['## Ready', '\n\nPassed', 'Another'])
+
+    def test_steering_starts_distinct_acp_message_without_restarting_tool(self):
+        self.session.stream_blocks('before', [self.block('<p>Working</p>')], final=True)
+        self.session.turn_update(self.session.turn, {'sessionUpdate': 'tool_call',
+            'toolCallId': 'running', 'title': 'Build', 'status': 'in_progress'})
+        self.session.steering_submitted(self.web)
+        self.session.stream_blocks('after', [self.block('<p>Understood</p>'),
+            self.block('<p>Continuing</p>')], final=True)
+        self.session.turn_update(self.session.turn, {'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'running', 'status': 'completed'})
+        updates = self.updates()
+        self.assertEqual([(u['messageId'], u['content']['text']) for u in updates
+                          if u['sessionUpdate'] == 'agent_message_chunk'],
+                         [('before', 'Working'), ('after', 'Understood'),
+                          ('after', '\n\nContinuing')])
+        self.assertEqual([u['toolCallId'] for u in updates if 'toolCallId' in u],
+                         ['running', 'running'])
 
     def test_multiple_assistant_messages_resume_without_dropping_or_replaying(self):
         self.session.stream_blocks('first', [self.block('<p>Plan</p>'),
@@ -524,6 +541,8 @@ class AcpStreamingTests(unittest.TestCase):
         self.assertEqual(self.session.turn.streamed_markdown,
                          'Checking.\n\nThe objective stands.\n\n**Found it.**\n\nTiming comes next.')
         self.assertEqual(self.session.turn.finished_stream_message_ids, {'first', 'second'})
+        self.assertEqual([u['messageId'] for u in updates if u['sessionUpdate'] == 'agent_message_chunk'],
+                         ['first', 'first:after-tool', 'second', 'second:after-tool'])
 
     def test_json_tool_request_does_not_escape_when_first_block(self):
         code = self.block('<pre><code class="language-json">' +
@@ -628,8 +647,8 @@ class AcpStreamingTests(unittest.TestCase):
             'id': 'a2', 'html': '<p>Actually finished</p>',
             'blocks': [self.block('<p>Actually finished</p>')]}
         self.session.finish_dom_response(interface, self.web, 'Actually finished', 'a2')
-        self.assertEqual(''.join(u['content']['text'] for u in self.updates()),
-                         'Preparing\n\nWorking\n\nActually finished')
+        self.assertEqual([(u['messageId'], u['content']['text']) for u in self.updates()],
+                         [('a1', 'Preparing'), ('a1', '\n\nWorking'), ('a2', 'Actually finished')])
 
     def test_cancellation_never_streams_more(self):
         self.session.turn.cancelled = True
