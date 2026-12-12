@@ -15,6 +15,7 @@ from unittest import mock
 
 import acp_server as acp
 from acp_session_store import AcpSessionStore
+from acp_protocol_log import AcpProtocolLog
 from chatgpt_web import (
     AssistantSnapshot, ChatGPTWeb, ImageAttachment, PendingResponse, TerminalExpectation, WebSession,
     WebSessionWatcher,
@@ -66,7 +67,6 @@ class AcpServerTests(unittest.TestCase):
         self.assertEqual(events[1]['protocolVersion'], 1)
         self.assertNotIn('PRIVATE-CLIENT-CONTENT', contents)
         self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
-        from acp_protocol_log import AcpProtocolLog
         logger = AcpProtocolLog(log_path)
         self.addCleanup(logger.close)
         self.server.protocol_log = logger
@@ -405,7 +405,7 @@ class AcpServerTests(unittest.TestCase):
     def test_chatgpt_startup_error_is_forwarded_to_client(self):
         session_id = self.new_session()
         interface = mock.Mock(spec=ChatGPTWeb)
-        message = 'A temporary limit is preventing this chat from loading. Please try again later.'
+        message = 'Unable to load conversation abc'
         interface.create_root_conversation.side_effect = acp.ChatGPTPageError(message)
         self.server.interface_factory = mock.Mock(return_value=interface)
         self.send_prompt(session_id, 42, 'Start')
@@ -427,7 +427,7 @@ class AcpServerTests(unittest.TestCase):
         interface = mock.Mock(spec=ChatGPTWeb)
         root = self.fake_web('blocked-chat')
         interface.create_root_conversation.return_value = root
-        message = 'A temporary limit is preventing this chat from loading. Please try again later.'
+        message = 'Unable to load conversation abc'
         interface.raise_for_page_error.side_effect = acp.ChatGPTPageError(message)
         self.server.interface_factory = mock.Mock(return_value=interface)
         self.send_prompt(session_id, 43, 'Start')
@@ -444,6 +444,219 @@ class AcpServerTests(unittest.TestCase):
         finally:
             self.server.stopping.set()
             self.server.worker.join(timeout=5)
+
+    def test_temporary_limit_keeps_active_turn_and_reloads_until_recovery(self):
+        log_path = Path(self.directory.name) / 'recovery.jsonl'
+        logger = AcpProtocolLog(log_path)
+        self.addCleanup(logger.close)
+        self.server.protocol_log = logger
+        session = self.server.sessions[self.new_session()]
+        interface = mock.Mock(spec=ChatGPTWeb)
+        root = self.fake_web('limited-chat')
+        session.web = root
+        session.turn = acp.Turn(43, 'PRIVATE-PROMPT')
+        pending = PendingResponse('PRIVATE-TOOL-RESULT', 'summary')
+        root.pending_responses.append(pending)
+        root.seen_fingerprints.add('claimed-tool')
+        root.delivery_failure_started_at = 90.0
+        expectation = TerminalExpectation('previous result', 'old-user')
+        root.terminal_expectation = expectation
+        session.turn.steering.append(('More instructions', ()))
+        error = acp.ChatGPTPageError('A temporary limit is preventing this chat from loading. Try again later.')
+        interface.rate_limit_remaining.return_value = 0.0
+        interface.raise_for_page_error.side_effect = error
+        now = 100.0
+        with (mock.patch.object(acp.time, 'monotonic', side_effect=lambda: now),
+              mock.patch.object(acp.random, 'uniform', return_value=300.0),
+              mock.patch.object(acp.sys, 'stderr', new_callable=io.StringIO) as diagnostic):
+            session.defer_temporary_limit(error)
+            self.assertEqual(session.turn.temporary_limit_retry_at, 400.0)
+            now = 399.0
+            self.assertFalse(session.temporary_limit_ready(interface))
+            interface.reload_session.assert_not_called()
+            now = 400.0
+            self.assertFalse(session.temporary_limit_ready(interface))
+            self.assertEqual(session.turn.temporary_limit_retry_at, 700.0)
+            now = 700.0
+            interface.reload_session.side_effect = RuntimeError('PRIVATE-RELOAD-ERROR')
+            self.assertFalse(session.temporary_limit_ready(interface))
+            now = 4600.0
+            interface.reload_session.side_effect = None
+            self.assertFalse(session.temporary_limit_ready(interface))
+            self.assertEqual(session.turn.temporary_limit_retry_at, 4900.0)
+            self.assertEqual(session.turn.request_id, 43)
+            self.assertEqual(root.pending_responses, [pending])
+            self.assertEqual(root.seen_fingerprints, {'claimed-tool'})
+            self.assertIs(root.terminal_expectation, expectation)
+            self.assertEqual(session.turn.steering, [('More instructions', ())])
+            self.assertFalse(any(m.get('id') == 43 for m in self.messages()))
+            interface.raise_for_page_error.side_effect = None
+            now = 4900.0
+            self.assertTrue(session.temporary_limit_ready(interface))
+            session.clear_temporary_limit()
+            self.assertEqual(root.delivery_failure_started_at, 4890.0)
+            self.assertIsNone(session.turn.temporary_limit_retry_at)
+            self.assertIn('Keeping ACP turn open', diagnostic.getvalue())
+            self.assertIn('resuming ACP turn', diagnostic.getvalue())
+        self.assertEqual(interface.reload_session.call_args_list, [mock.call(root)] * 4)
+        interface.submit.assert_not_called()
+        session.turn.steering.clear()
+        root.pending_responses.clear()
+        session.complete('Recovered')
+        self.assertEqual(self.messages()[-1], {'jsonrpc': '2.0', 'id': 43,
+                                                'result': {'stopReason': 'end_turn'}})
+        contents = log_path.read_text()
+        records = [json.loads(line) for line in contents.splitlines()]
+        events = [r for r in records if r['direction'] == 'internal']
+        self.assertEqual([r['event'] for r in events], [
+            'temporary_limit.detected', 'temporary_limit.retry_scheduled',
+            *(['temporary_limit.retry_scheduled', 'temporary_limit.reload_attempt',
+               'temporary_limit.retry_result'] * 4), 'temporary_limit.recovered',
+        ])
+        self.assertTrue(all(r['sessionId'] == session.session_id and r['id'] == 43
+                            and r['pid'] == os.getpid() and r['phase'] == 'active'
+                            for r in events))
+        self.assertEqual([r['attempt'] for r in events if r['event'].endswith('.reload_attempt')],
+                         [1, 2, 3, 4])
+        results = [r for r in events if r['event'].endswith('.retry_result')]
+        self.assertEqual([r['outcome'] for r in results],
+                         ['still_blocked', 'reload_error', 'still_blocked', 'page_clear'])
+        self.assertEqual(results[1]['errorType'], 'RuntimeError')
+        self.assertEqual(events[-1]['elapsedSeconds'], 4800.0)
+        self.assertEqual(events[-1]['attempt'], 4)
+        self.assertEqual(records[-1]['stopReason'], 'end_turn')
+        self.assertEqual(records[-1]['id'], events[-1]['id'])
+        self.assertNotIn('PRIVATE-', contents)
+        self.assertNotIn('A temporary limit is preventing', contents)
+
+    def test_temporary_limit_logs_provider_cooldown_and_abandoned_episode(self):
+        log_path = Path(self.directory.name) / 'recovery.jsonl'
+        logger = AcpProtocolLog(log_path)
+        self.addCleanup(logger.close)
+        self.server.protocol_log = logger
+        session = self.server.sessions[self.new_session()]
+        session.web = self.fake_web('limited-chat')
+        session.turn = acp.Turn('request-1', 'PRIVATE-PROMPT')
+        interface = mock.Mock(spec=ChatGPTWeb)
+        interface.rate_limit_remaining.return_value = 600.0
+        error = acp.ChatGPTPageError('A temporary limit is preventing this chat from loading.')
+        now = 100.0
+        with (mock.patch.object(acp.time, 'monotonic', side_effect=lambda: now),
+              mock.patch.object(acp.random, 'uniform', return_value=300.0)):
+            session.defer_temporary_limit(error, startup=True)
+            now = 400.0
+            self.assertFalse(session.temporary_limit_ready(interface))
+            self.assertEqual(session.turn.temporary_limit_retry_at, 1000.0)
+            interface.reload_session.assert_not_called()
+            now = 450.0
+            session.acknowledge_cancel()
+            session.cancel(interface)
+        records = [json.loads(line) for line in log_path.read_text().splitlines()]
+        events = [r for r in records if r['direction'] == 'internal']
+        self.assertEqual([r['event'] for r in events], [
+            'temporary_limit.detected', 'temporary_limit.retry_scheduled',
+            'temporary_limit.retry_deferred', 'temporary_limit.ended'])
+        self.assertEqual(events[2]['retryDelaySeconds'], 600.0)
+        self.assertEqual(events[2]['outcome'], 'provider_cooldown')
+        self.assertEqual(events[3]['outcome'], 'cancelled')
+        self.assertEqual(events[3]['elapsedSeconds'], 350.0)
+        self.assertTrue(all(r['attempt'] == 0 and r['phase'] == 'startup'
+                            and r['id'] == 'request-1' for r in events))
+        self.assertEqual(records[-1]['stopReason'], 'cancelled')
+
+    def test_temporary_limit_logging_failure_does_not_abort_turn(self):
+        log_path = Path(self.directory.name) / 'recovery.jsonl'
+        session = self.server.sessions[self.new_session()]
+        logger = AcpProtocolLog(log_path)
+        logger.close()
+        self.server.protocol_log = logger
+        session.turn = acp.Turn(43, 'Start')
+        session.web = self.fake_web('limited-chat')
+        error = acp.ChatGPTPageError('A temporary limit is preventing this chat from loading.')
+        with mock.patch.object(acp.random, 'uniform', return_value=300.0):
+            session.defer_temporary_limit(error)
+        self.assertIsNotNone(session.turn.temporary_limit_retry_at)
+        self.assertFalse(any(m.get('id') == 43 for m in self.messages()))
+
+
+    def test_temporary_limit_worker_recovers_without_resubmitting_and_keeps_other_sessions_live(self):
+        session = self.server.sessions[self.new_session()]
+        other = self.server.sessions[self.new_session()]
+        interface = mock.Mock(spec=ChatGPTWeb)
+        root = self.fake_web('limited-chat')
+        healthy = self.fake_web('healthy-chat')
+        interface.create_root_conversation.side_effect = [root, healthy]
+        interface.rate_limit_remaining.return_value = 0.0
+        blocked = threading.Event()
+        lifted = threading.Event()
+        error = acp.ChatGPTPageError('A temporary limit is preventing this chat from loading.')
+        def check(page):
+            if page is root.page and not lifted.is_set():
+                blocked.set()
+                raise error
+        interface.raise_for_page_error.side_effect = check
+        self.server.interface_factory = mock.Mock(return_value=interface)
+        session.ensure_watcher(interface)
+        other.ensure_watcher(interface)
+        def wait_reply(request_id):
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                reply = next((m for m in self.messages() if m.get('id') == request_id), None)
+                if reply is not None:
+                    return reply
+                time.sleep(0.01)
+            self.fail('missing ACP reply')
+        try:
+            with (mock.patch.object(acp.random, 'uniform', return_value=300.0),
+                  mock.patch.object(session.watcher, 'step', side_effect=lambda: session.complete('Recovered')),
+                  mock.patch.object(other.watcher, 'step', side_effect=lambda: other.complete('Healthy')),
+                  mock.patch.object(session, 'observe_stream'), mock.patch.object(other, 'observe_stream')):
+                self.send_prompt(session.session_id, 42, 'Start')
+                self.assertTrue(blocked.wait(3))
+                self.send_prompt(other.session_id, 43, 'Other task')
+                self.assertEqual(wait_reply(43)['result'], {'stopReason': 'end_turn'})
+                self.assertFalse(any(m.get('id') == 42 for m in self.messages()))
+                interface.reload_session.assert_not_called()
+                lifted.set()
+                session.turn.temporary_limit_retry_at = 0.0
+                self.assertEqual(wait_reply(42)['result'], {'stopReason': 'end_turn'})
+                interface.reload_session.assert_called_once_with(root)
+                self.assertEqual(interface.create_root_conversation.call_count, 2)
+                interface.submit.assert_not_called()
+        finally:
+            self.server.stopping.set()
+            self.server.worker.join(5)
+
+    def test_temporary_limit_startup_is_retried_and_can_be_cancelled(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                session = self.server.sessions[self.new_session()]
+                interface = mock.Mock(spec=ChatGPTWeb)
+                root = self.fake_web('startup-chat')
+                error = acp.ChatGPTPageError('A temporary limit is preventing this chat from loading.')
+                error.startup = acp.ConversationStartup(root.page, submitted=True)
+                interface.create_root_conversation.side_effect = [error, root]
+                interface.rate_limit_remaining.return_value = 0.0
+                session.turn = acp.Turn(42, 'Start')
+                with mock.patch.object(acp.random, 'uniform', return_value=300.0):
+                    self.server.start_session_turn(session, interface, session.turn)
+                    self.assertTrue(session.turn.startup_pending)
+                    self.assertIs(session.startup_page, error.startup)
+                    self.assertFalse(any(m.get('id') == 42 for m in self.messages()))
+                    if cancel:
+                        session.acknowledge_cancel()
+                        session.cancel(interface)
+                        root.page.close.assert_called_once()
+                        interface.create_root_conversation.assert_called_once()
+                        self.assertEqual(self.messages()[-1]['result'], {'stopReason': 'cancelled'})
+                    else:
+                        session.turn.temporary_limit_retry_at = 0.0
+                        self.assertTrue(session.temporary_limit_ready(interface))
+                        self.server.start_session_turn(session, interface, session.turn)
+                        self.assertIs(interface.create_root_conversation.call_args.kwargs['resume_startup'], error.startup)
+                        self.assertFalse(session.turn.startup_pending)
+                        self.assertIsNone(session.startup_page)
+                        self.assertIs(session.web, root)
 
     def test_first_turn_startup_observes_cancel_close_and_shutdown(self):
         session_id = self.new_session()

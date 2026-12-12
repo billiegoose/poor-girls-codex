@@ -1,4 +1,4 @@
-"""Append-only, metadata-only JSONL trace for ACP stdio traffic.
+"""Append-only, metadata-only JSONL trace for ACP stdio traffic and recovery.
 
 The trace deliberately excludes prompt text, assistant text, tool arguments,
 result bodies, and error messages. A successful outbound record means PGC
@@ -81,6 +81,35 @@ class AcpProtocolLog:
             error = message.get('error')
             if isinstance(error, dict) and isinstance(error.get('code'), int):
                 event['errorCode'] = error['code']
+        self._append(event)
+
+    def record_temporary_limit(
+        self, event: str, *, session_id: str, request_id: int | str,
+        phase: str, attempt: int, elapsed_seconds: float,
+        retry_delay_seconds: float | None = None, outcome: str | None = None,
+        error_type: str | None = None,
+    ) -> None:
+        """Record recovery metadata, never the banner, exception text or prompt."""
+        metadata: dict[str, Any] = {
+            'timestamp': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
+            'pid': os.getpid(),
+            'direction': 'internal',
+            'event': 'temporary_limit.' + event,
+            'sessionId': session_id,
+            'id': request_id,
+            'phase': phase,
+            'attempt': attempt,
+            'elapsedSeconds': round(elapsed_seconds, 3),
+        }
+        if retry_delay_seconds is not None:
+            metadata['retryDelaySeconds'] = round(retry_delay_seconds, 3)
+        if outcome is not None:
+            metadata['outcome'] = outcome
+        if error_type is not None:
+            metadata['errorType'] = error_type
+        self._append(metadata)
+
+    def _append(self, event: dict[str, Any]) -> None:
         with self._lock:
             if self._failed:
                 return

@@ -12,7 +12,7 @@ from unittest import mock
 import acp_server as acp
 import poor_girls_codex as pgc
 from acp_session_store import AcpSessionStore
-from chatgpt_web import ChatGPTWeb, WebSession, MessageTooLongError
+from chatgpt_web import ChatGPTWeb, WebSession, MessageTooLongError, ChatGPTPageError
 from queue_status import QueueStatus, HISTORY_LIMIT
 
 
@@ -115,6 +115,36 @@ class QueueStatusTests(unittest.TestCase):
         self.watcher.acknowledge_queue_delivery(self.root)
         self.assertTrue(self.rows()['build']['delivered_to_chatgpt'])
         self.assertEqual(self.rows()['later']['delivery_id'], ChatGPTWeb.delivery_id(submitted))
+
+    def test_replacement_prompt_recovers_original_queue_delivery_after_uncertain_send(self):
+        self.dispatch({'tool': 'run', 'id': 'finished', 'script': 'printf done'})
+        self.session.async_batches[0][-1].result(timeout=5)
+        self.session.drain_tool_results()
+        self.assertEqual(self.rows()['finished']['delivery_state'], 'pending')
+        turn = acp.Turn(2, 'Replacement instruction')
+        self.session.turn = turn
+        self.interface.raise_for_page_error.return_value = None
+        error = ChatGPTPageError('A temporary limit is preventing this chat from loading.')
+        error.submission_uncertain = True
+        self.interface.submit.side_effect = error
+        with self.assertRaises(ChatGPTPageError):
+            self.session.start(self.interface)
+        submitted = self.interface.submit.call_args.args[1]
+        delivery_id = ChatGPTWeb.delivery_id(submitted)
+        self.assertIsNotNone(delivery_id)
+        self.assertEqual(turn.uncertain_start_submission, submitted)
+        self.assertEqual(self.rows()['finished']['delivery_state'], 'pending')
+        self.interface.submit.side_effect = None
+        self.interface.latest_user_message.return_value = ('new-user', submitted)
+        self.interface.latest_user_matches_submission.return_value = True
+        self.session.start(self.interface)
+        self.interface.submit.assert_called_once()
+        self.interface.latest_user_matches_submission.assert_called_once_with(self.root, submitted)
+        self.assertIsNone(turn.uncertain_start_submission)
+        self.assertEqual(self.root.pending_responses, [])
+        self.assertEqual(self.rows()['finished']['delivery_id'], delivery_id)
+        self.watcher.acknowledge_queue_delivery(self.root)
+        self.assertTrue(self.rows()['finished']['delivered_to_chatgpt'])
 
     def test_steer_between_real_queued_calls_preserves_execution_order(self):
         release = Path(self.session.cwd) / 'release-first'

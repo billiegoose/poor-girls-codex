@@ -719,6 +719,51 @@ class ChatGPTWebTests(unittest.TestCase):
         self.assertEqual(interface.submit.call_args.kwargs, {})
         self.assertEqual(child.thinking_effort, 'high')
 
+    def test_temporary_limit_startup_retains_same_page_and_does_not_replay_send(self) -> None:
+        for after_send in (False, True):
+            with self.subTest(after_send=after_send):
+                interface = web.ChatGPTWeb()
+                context = mock.Mock()
+                page = context.new_page.return_value
+                interface._browser = mock.Mock(contexts=[context])
+                error = web.ChatGPTPageError('A temporary limit is preventing this chat from loading.')
+                interface._open_chat_page = mock.Mock(side_effect=None if after_send else error)
+                interface.submit = mock.Mock()
+                interface.wait_for_started_conversation = mock.Mock(side_effect=error if after_send else None)
+                interface.describe_page = mock.Mock(return_value=('saved-chat', 'Saved chat'))
+                with self.assertRaises(web.ChatGPTPageError) as caught:
+                    interface.create_root_conversation('BOOTSTRAP', retain_temporary_limit=True)
+                startup = caught.exception.startup
+                self.assertIs(startup.page, page)
+                self.assertEqual(startup.submitted, after_send)
+                self.assertEqual(interface.submit.call_count, int(after_send))
+                page.close.assert_not_called()
+                interface._open_chat_page.side_effect = None
+                interface.wait_for_started_conversation.side_effect = None
+                root = interface.create_root_conversation('BOOTSTRAP', retain_temporary_limit=True,
+                                                          resume_startup=startup)
+                self.assertIs(root.page, page)
+                context.new_page.assert_called_once()
+                interface.submit.assert_called_once()
+                page.close.assert_not_called()
+
+    def test_temporary_limit_reopening_retains_same_page(self) -> None:
+        interface = web.ChatGPTWeb()
+        context = mock.Mock()
+        page = context.new_page.return_value
+        interface._browser = mock.Mock(contexts=[context])
+        error = web.ChatGPTPageError('A temporary limit is preventing this chat from loading.')
+        interface._open_chat_page = mock.Mock(side_effect=error)
+        interface.describe_page = mock.Mock(return_value=('saved-chat', 'Saved chat'))
+        with self.assertRaises(web.ChatGPTPageError) as caught:
+            interface.open_conversation('saved-chat', retain_temporary_limit=True)
+        page.close.assert_not_called()
+        interface._open_chat_page.side_effect = None
+        root = interface.open_conversation('saved-chat', retain_temporary_limit=True,
+                                           resume_startup=caught.exception.startup)
+        self.assertIs(root.page, page)
+        context.new_page.assert_called_once()
+
     def test_root_waits_past_composer_deadline_to_submit_after_login(self) -> None:
         interface = web.ChatGPTWeb()
         context = mock.Mock()
