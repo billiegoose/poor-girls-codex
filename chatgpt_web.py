@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, unquote, urlparse
 
 from camera_bridge import CameraBridgeError, request_capture
 from progress_ui import ResponseProgress, color as progress_color
+from queue_status import QueueStatus
 
 
 ASSISTANT_SELECTOR = '[data-message-author-role="assistant"]'
@@ -324,6 +325,7 @@ class PendingResponse:
     images: tuple[ImageAttachment, ...] = ()
     is_steering: bool = False
     is_tool_result: bool = False
+    queue_keys: tuple[str, ...] = ()
 
     def render(self) -> str:
         return self.fallback if self.compact else self.result
@@ -382,6 +384,8 @@ class WebSession:
     stall_last_user_message_id: str | None = None
     stall_terminal: bool = False
     thinking_effort: str | None = None
+    queue_acknowledgement: TerminalExpectation | None = None
+    queue_ack_keys: tuple[str, ...] = ()
 
     @property
     def url(self) -> str:
@@ -2118,6 +2122,7 @@ class WebSessionWatcher:
         new_root_conversation: bool = False,
         on_session_attached: Callable[[WebSession], None] | None = None,
         managed_only: bool = False,
+        queue_status: QueueStatus | None = None,
         settle_seconds: float = DEFAULT_SETTLE_SECONDS,
         poll_seconds: float = DEFAULT_POLL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
@@ -2145,6 +2150,7 @@ class WebSessionWatcher:
         self.ignored_conversation_ids: set[str] = set()
         self.on_session_attached = on_session_attached
         self.managed_only = managed_only
+        self.queue_status = queue_status
         self.settle_seconds = settle_seconds
         self.poll_seconds = poll_seconds
         self.clock = clock
@@ -2240,6 +2246,10 @@ class WebSessionWatcher:
             session.cdp_session = None
         session.page.close()
         routing_session_id = session.routing_session_id
+        if self.queue_status is not None:
+            for response in session.pending_responses:
+                self.queue_status.delivery(response.queue_keys, 'discarded')
+            self.queue_status.delivery(session.queue_ack_keys, 'unconfirmed')
         if routing_session_id is not None:
             self.sessions_by_routing_id.pop(routing_session_id, None)
             session.routing_session_id = None
@@ -2331,6 +2341,9 @@ class WebSessionWatcher:
                 'skipped': True,
                 'error': 'skipped because this subagent already handed off',
             }
+
+        if tool == 'queue_status':
+            return {**base, 'ok': False, 'error': 'queue_status requires ACP mode with its independent tool executor'}
 
         if tool == 'restart':
             if self.root_session_id is None or routing_session_id != self.root_session_id:
@@ -2922,7 +2935,7 @@ class WebSessionWatcher:
         calls = self.request_calls(request)
         image_attachments: list[ImageAttachment] = []
         has_orchestration = any(
-            isinstance(call, dict) and call.get('tool') in {'subagent', 'handoff', 'restart', 'attach_image', 'camera'}
+            isinstance(call, dict) and call.get('tool') in {'subagent', 'handoff', 'restart', 'attach_image', 'camera', 'queue_status'}
             for call in calls
         )
         progress_prefix = self.progress_prefix(routing_session_id)
@@ -2952,7 +2965,8 @@ class WebSessionWatcher:
         return self.publish_tool_result(session, request, result, image_attachments)
 
     def publish_tool_result(self, session: WebSession, request: Any, result: Any,
-                            image_attachments: list[ImageAttachment]) -> bool:
+                            image_attachments: list[ImageAttachment], *,
+                            queue_keys: tuple[str, ...] = ()) -> bool:
         """Browser-thread publication for synchronous or deferred requests."""
         calls = self.request_calls(request)
         progress_prefix = self.progress_prefix(session.routing_session_id)
@@ -2966,6 +2980,8 @@ class WebSessionWatcher:
             for index, call in enumerate(calls)
         )
         if successful_handoff:
+            if self.queue_status is not None:
+                self.queue_status.delivery(queue_keys, 'discarded')
             session.retire_requested = True
             self.retire_subagent(session)
             return True
@@ -2978,6 +2994,7 @@ class WebSessionWatcher:
                 progress=response_progress,
                 images=tuple(image_attachments),
                 is_tool_result=True,
+                queue_keys=queue_keys,
             )
         )
         response_progress.set_status('[pending]')
@@ -2985,6 +3002,43 @@ class WebSessionWatcher:
         # timestamp captured when the watcher iteration began.
         self.note_forward_progress(session, self.clock())
         return True
+
+    def record_queue_submission(self, session: WebSession, responses: list[PendingResponse],
+                                text: str, previous_user_id: str | None) -> None:
+        if self.queue_status is None:
+            return
+        keys = tuple(key for response in responses for key in response.queue_keys)
+        if not keys:
+            return
+        # A subsequent submission may supersede an unobserved delivery. Do not
+        # infer acknowledgement from a newer, unrelated user message.
+        if session.queue_ack_keys:
+            self.queue_status.delivery(session.queue_ack_keys, 'unconfirmed')
+        delivery_id = ChatGPTWeb.delivery_id(text)
+        for response in responses:
+            self.queue_status.delivery(response.queue_keys, 'submitted', delivery_id=delivery_id,
+                                       compact=response.compact)
+        session.queue_acknowledgement = TerminalExpectation(text, previous_user_id)
+        session.queue_ack_keys = keys
+
+    def acknowledge_queue_delivery(self, session: WebSession) -> None:
+        expectation = session.queue_acknowledgement
+        if self.queue_status is None or expectation is None:
+            return
+        latest = self.interface.latest_user_message(session)
+        if not isinstance(latest, tuple) or len(latest) != 2:
+            return
+        message_id, text = latest
+        if (message_id is not None and message_id != expectation.previous_user_message_id
+                and isinstance(text, str)
+                and ChatGPTWeb.submission_text_matches(text, expectation.submitted_text)):
+            self.confirm_queue_delivery(session)
+
+    def confirm_queue_delivery(self, session: WebSession) -> None:
+        if self.queue_status is not None:
+            self.queue_status.delivery(session.queue_ack_keys, 'acknowledged')
+        session.queue_ack_keys = ()
+        session.queue_acknowledgement = None
 
     def recover_rejected_submission(self, session: WebSession) -> bool:
         if not session.last_submitted_responses:
@@ -2998,9 +3052,13 @@ class WebSessionWatcher:
         session.last_submitted_responses = []
         session.terminal_expectation = None
         for response in restored:
+            if self.queue_status is not None:
+                self.queue_status.delivery(response.queue_keys, 'pending')
             response.compact = True
             response.set_status('Message too large [retry with summary]')
         session.pending_responses = restored + session.pending_responses
+        session.queue_ack_keys = ()
+        session.queue_acknowledgement = None
         return True
 
     @staticmethod
@@ -3012,12 +3070,13 @@ class WebSessionWatcher:
             remaining -= 1
         return min(delay, DELIVERY_RETRY_MAX_SECONDS)
 
-    @staticmethod
-    def raise_if_delivery_timed_out(session: WebSession, now: float) -> None:
+    def raise_if_delivery_timed_out(self, session: WebSession, now: float) -> None:
         started_at = session.delivery_failure_started_at
         if started_at is None or now - started_at < DELIVERY_FAILURE_TIMEOUT_SECONDS:
             return
         for response in session.pending_responses:
+            if self.queue_status is not None:
+                self.queue_status.delivery(response.queue_keys, 'failed')
             response.set_status('Delivery failed for 1 hour; stopping PGC')
         raise DeliveryFailureTimeout(
             f'{session.label}: unable to deliver tool results for 1 hour; stopping PGC'
@@ -3033,6 +3092,8 @@ class WebSessionWatcher:
         session.delivery_attempt += 1
         session.next_delivery_at = now + delay
         for response in session.pending_responses:
+            if self.queue_status is not None:
+                self.queue_status.delivery(response.queue_keys, 'retrying')
             response.set_status(
                 f'ChatGPT send button is not available [retry in {delay:g}s]'
             )
@@ -3077,6 +3138,7 @@ class WebSessionWatcher:
         if now < session.next_delivery_at:
             return False
 
+        self.acknowledge_queue_delivery(session)
         latest_user_before = self.interface.latest_user_message(session)
         previous_user_message_id = (
             latest_user_before[0]
@@ -3118,7 +3180,7 @@ class WebSessionWatcher:
                 return False
             for response in selected:
                 response.set_status('[sent summary]')
-            session.last_submitted_responses = []
+            session.last_submitted_responses = list(selected) if self.queue_status is not None else []
         except RuntimeError:
             self.schedule_delivery_retry(session, now)
             return False
@@ -3127,6 +3189,7 @@ class WebSessionWatcher:
                 response.set_status('[sent summary]' if response.compact else '[sent]')
             session.last_submitted_responses = list(selected)
 
+        self.record_queue_submission(session, selected, submitted_text, previous_user_message_id)
         # Remove exactly the submitted items; unsent tool results remain
         # queued and cannot carry the already-delivered steering text.
         submitted_ids = {id(response) for response in selected}
@@ -3237,6 +3300,7 @@ class WebSessionWatcher:
                 continue
             try:
                 recovered = self.recover_rejected_submission(session)
+                self.acknowledge_queue_delivery(session)
                 if recovered:
                     self.note_forward_progress(session, self.clock())
                 progressed = recovered or progressed

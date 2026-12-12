@@ -231,6 +231,7 @@ PGC has three currently supported execution configurations. **T3 Code / ACP is a
 | Accept audio or resource blocks in an incoming ACP prompt | — | — | ❌ |
 | Reload stalled ChatGPT pages and retry result delivery | ✅ | ✅ | ✅ |
 | Restart running PGC from a `restart {}` tool call | ✅ | ✅ | ✅ |
+| Inspect active tool queue independently (`queue_status`) | ❌ | ❌ | ✅ |
 | Resume a session after an ACP provider process restart | — | — | ⚠️ |
 | ACP `session/load` / transcript replay to the client | — | — | ❌ |
 | ACP checkpoint rollback | — | — | ❌ |
@@ -247,6 +248,7 @@ PGC has three currently supported execution configurations. **T3 Code / ACP is a
 
 - **Image attachments from T3 are supported.** The ACP adapter advertises image prompt support and accepts base64 `image` blocks alongside `text` blocks, including image-only messages. Images are uploaded to ChatGPT with the initial or follow-up user message, including after session resumption. PNG, JPEG, GIF, and WebP are supported, up to 20 MiB per image and 40 MiB per prompt. Audio and resource blocks remain unsupported. The separate `attach_image {path}` tool continues to upload local images with tool results.
 - **Session resumption is not full history restoration.** Newer ACP sessions persist their identifiers and reopen their original ChatGPT conversation after the provider process restarts. T3 retains its own thread transcript; PGC does not implement `session/load`, transcript replay, or checkpoint rollback. Sessions created before persistence was implemented cannot be recovered automatically, and unresolved tool calls block unsafe resumption.
+- **Inspect tool progress without waiting for a build.** The standalone `queue_status {}` tool reports queued/running calls, recent completed/failed calls, process IDs, elapsed time, timeouts, output tails, and whether ChatGPT visibly acknowledged results. In an active ACP turn, steer the agent to call it while the original command runs. See [queue diagnostics](docs/acp.md#tool-result-delivery-and-diagnostics) for the independent ACP request and limitations.
 - **Restart preserves the ACP connection.** The root agent can use the standalone `restart {}` tool to reload PGC's code. PGC waits for the browser acknowledgement and drains pending deliveries across ACP sessions, then replaces its process with the same PID and stdio connection. The active task, session identities, subagents, and tool execution history survive the handoff. ACP cancellation remains best effort and cannot undo or interrupt a shell command already executing.
 - **T3 presentation is still incomplete.** Tool activity is reported through ACP updates, but assistant prose is delivered only when the response completes. Markdown reconstruction is best effort. T3-provided MCP servers and permission controls are not forwarded into the browser harness; local tools run with PGC's process permissions.
 

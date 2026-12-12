@@ -28,6 +28,7 @@ from typing import Any, Callable, TextIO
 
 import poor_girls_codex as pgc
 from acp_session_store import AcpSessionStore
+from queue_status import QueueStatus, current_call
 from acp_protocol_log import AcpProtocolLog, default_protocol_log_path
 from acp_tool_display import acp_content, display_input, display_name, display_output, display_title
 from chatgpt_web import (
@@ -103,6 +104,8 @@ class Turn:
     streamed_blocks: list[str] = field(default_factory=list)
     streamed_message_id: str | None = None
     streamed_markdown: str = ''
+    emitted_message_id: str | None = None
+    stream_wire_id: str | None = None
     stream_disabled: bool = False
     # A single ACP turn can contain several assistant messages separated by tools.
     # These cursors are per message, never a turn-wide prohibition on streaming.
@@ -147,7 +150,7 @@ class AcpSession:
         self.restart_webs: list[WebSession] | None = None
         self.startup_page: ConversationStartup | None = None
         # Browser-thread-owned: queued/running batches retain their originating turn.
-        self.async_batches: list[tuple[Turn, WebSession, Any, list[ImageAttachment], Future]] = []
+        self.async_batches: list[tuple[Turn, WebSession, Any, list[ImageAttachment], tuple[str, ...], Future]] = []
 
     def config_options(self) -> list[dict[str, Any]]:
         return [{
@@ -183,6 +186,7 @@ class AcpSession:
             + '- attach_image {path} - attach a local image to a tool result.\n'
             + '- camera {camera} - request an authorized board or monitor JPEG.\n'
             + '- subagent {name,prompt} - create a ChatGPT subagent.\n'
+            + '- queue_status {} - inspect tool queue, live subprocesses, recent output and delivery. Bypasses the execution queue; use as a standalone call.\n'
             + '- restart {} - reload PGC in place after its tool result is acknowledged; '
             + 'the ACP connection and active task continue. Use as a standalone call.\n'
             + '\nTool requests may execute asynchronously. Additional user messages can arrive before earlier tool results. '
@@ -272,7 +276,7 @@ class AcpSession:
                 self.server.update(self.session_id, update)
 
     def has_outstanding_tools(self, web: WebSession | None = None) -> bool:
-        return any(web is None or origin is web for _, origin, _, _, _ in self.async_batches)
+        return any(web is None or origin is web for _, origin, _, _, _, _ in self.async_batches)
 
     def defer_tool_request(self, interface: ChatGPTWeb, web: WebSession, snapshot: AssistantSnapshot | None,
                            request: Any, images: list[ImageAttachment], kwargs: dict[str, Any]) -> bool:
@@ -285,6 +289,17 @@ class AcpSession:
         if web is self.web and snapshot is not None:
             self.begin_tool_prose(interface, web, snapshot, request)
             self.finish_tool_prose(interface, web)
+        calls, _, _, _ = pgc.request_calls(request)
+        if len(calls) == 1 and calls[0].get('tool') == 'queue_status':
+            # No submission to the local executor, even if it is stuck forever.
+            def inspect(call: dict[str, Any], index: int) -> Any:
+                return {'id': call.get('id', str(index)), 'tool': 'queue_status', 'ok': True,
+                        **self.server.queue_status.snapshot(self.routing_id)}
+            result = self.tool_request(request, owner_turn=turn, tool_executor=inspect, announce=False)
+            self.watcher.publish_tool_result(web, request, result, images)
+            return True
+        registry = self.server.queue_status
+        keys = registry.admit(request['session'], calls)
         original_executor = kwargs.get('tool_executor')
         def execute(call: dict[str, Any], index: int) -> Any:
             if turn.cancelled or self.server.stopping.is_set() or web.retire_requested:
@@ -297,16 +312,41 @@ class AcpSession:
                     call = {**call, 'path': str(Path(self.cwd) / Path(call['path']).expanduser())}
                 return original_executor(call, index)
             return self.server.execute_local(self.cwd, call, index)
+        def tracked_execute(call: dict[str, Any], index: int) -> Any:
+            key = keys[index]
+            registry.start(key)
+            token = current_call.set((registry, key))
+            try:
+                result = execute(call, index)
+            except Exception as exc:
+                registry.finish(key, {'ok': False, 'error': f'{type(exc).__name__}: {exc}'})
+                raise
+            finally:
+                current_call.reset(token)
+            registry.finish(key, result)
+            return result
+
+        def run_batch() -> Any:
+            try:
+                result = self.tool_request(request, owner_turn=turn, tool_executor=tracked_execute, announce=False)
+            except Exception as exc:
+                for key in keys:
+                    registry.finish(key, {'ok': False, 'error': f'tool execution failed: {exc}'})
+                raise
+            # Includes stop_on_error and cancellation skips that never entered the executor.
+            for key, item in zip(keys, result if isinstance(result, list) else [result], strict=True):
+                registry.finish(key, item)
+            return result
+
         # ACP already emits per-call progress. Avoid sharing the terminal progress
         # renderer across threads; the browser remains the only DOM owner.
-        future = self.server.tool_executor.submit(self.tool_request, request, owner_turn=turn,
-                                                 tool_executor=execute, announce=False)
-        self.async_batches.append((turn, web, request, images, future))
+        future = self.server.tool_executor.submit(run_batch)
+        self.async_batches.append((turn, web, request, images, keys, future))
         return True
 
     def drain_tool_results(self) -> None:
         for batch in list(self.async_batches):
-            turn, web, request, images, future = batch
+            turn, web, request, images, keys, future = batch
             if not future.done():
                 continue
             # Only this browser worker mutates delivery queues. Claiming occurred
@@ -318,10 +358,16 @@ class AcpSession:
                 failures = [{**pgc.skipped_result(call, i), 'error': f'tool execution failed: {type(exc).__name__}: {exc}'}
                             for i, call in enumerate(calls)]
                 result = failures[0] if single else failures
+                for key, item in zip(keys, failures, strict=True):
+                    self.server.queue_status.finish(key, item)
+            published = False
             if self.watcher is not None and self.turn is turn and not self.closing:
                 if web.conversation_id in self.watcher.sessions or web is self.web:
                     if not turn.cancelled or web is self.web:
-                        self.watcher.publish_tool_result(web, request, result, images)
+                        self.watcher.publish_tool_result(web, request, result, images, queue_keys=keys)
+                        published = True
+            if not published:
+                self.server.queue_status.delivery(keys, 'discarded')
             self.async_batches.remove(batch)
             turn.completion_candidate = None
         if not self.async_batches:
@@ -393,7 +439,7 @@ class AcpSession:
         self._close_stream_message()
         # Metadata-only delivery evidence; queue admission is not delivery.
         running = any(origin is web and not future.done()
-                      for _, origin, _, _, future in self.async_batches)
+                      for _, origin, _, _, _, future in self.async_batches)
         print(f'  [acp] steering submitted to browser; running_tools={running}',
               file=sys.stderr, flush=True)
 
@@ -446,16 +492,25 @@ class AcpSession:
         turn.awaiting_assistant = False
         return True
 
-    def _emit_markdown(self, markdown: str) -> None:
+    def _emit_markdown(self, markdown: str, *, message_id: str | None = None,
+                       continuation: bool = False) -> None:
         turn = self.turn
         if turn is None or not markdown:
             return
-        delta = ('\n\n' if turn.streamed_markdown else '') + markdown
+        # ACP clients use messageId to distinguish text segments within one
+        # prompt, including the assistant response after a native steer.
+        wire_id = (turn.stream_wire_id if message_id in (None, turn.streamed_message_id) else None) or message_id or turn.streamed_message_id or ('pgc-' + secrets.token_hex(16))
+        same_message = turn.emitted_message_id == wire_id
+        delta = ('' if continuation or not same_message else '\n\n') + markdown
         self.turn_update(turn, {
             'sessionUpdate': 'agent_message_chunk',
+            'messageId': wire_id,
             'content': {'type': 'text', 'text': delta},
         })
-        turn.streamed_markdown += delta
+        # Retain the existing turn-wide Markdown diagnostic independently of
+        # the per-message wire formatting.
+        turn.streamed_markdown += ('' if continuation or not turn.streamed_markdown else '\n\n') + markdown
+        turn.emitted_message_id = wire_id
 
     def _close_stream_message(self) -> None:
         """Flush its last *safe* block, then allow another assistant message.
@@ -470,6 +525,7 @@ class AcpSession:
         self.stream_blocks(message_id, turn.streamed_snapshot_blocks, final=True)
         turn.finished_stream_message_ids.add(message_id)
         turn.streamed_message_id = None
+        turn.stream_wire_id = None
         turn.streamed_blocks = []
         turn.streamed_snapshot_blocks = []
         turn.streamed_observed_text = ''
@@ -496,6 +552,7 @@ class AcpSession:
             return
         if turn.streamed_message_id is None:
             turn.streamed_message_id = message_id
+            turn.stream_wire_id = message_id
         converted = [(html_to_markdown(block['html']) or str(block.get('text') or '')).strip()
                      for block in blocks]
         turn.streamed_snapshot_blocks = [dict(block) for block in blocks]
@@ -617,6 +674,8 @@ class AcpSession:
         turn.pending_tool_prose = None
         blocks = self.tool_prose_blocks(interface, web, message_id, request)
         if blocks is not None:
+            if turn.streamed_message_id == message_id:
+                turn.stream_wire_id = message_id + ":after-tool"
             self.stream_blocks(message_id, blocks[0] + blocks[1], final=True)
         if turn.streamed_message_id == message_id:
             self._close_stream_message()
@@ -649,7 +708,7 @@ class AcpSession:
             fallback = (html_to_markdown(final_html) if final_html else '') or text
             if message_id is None or turn.streamed_message_id != message_id:
                 self._close_stream_message()
-                self._emit_markdown(fallback)
+                self._emit_markdown(fallback, message_id=message_id)
             else:
                 # Preserve already emitted blocks; append only the missing tail
                 # when a full final Markdown reconstruction has the same prefix.
@@ -657,11 +716,7 @@ class AcpSession:
                 if prefix and fallback.startswith(prefix):
                     suffix = fallback[len(prefix):]
                     if suffix:
-                        self.turn_update(turn, {
-                            'sessionUpdate': 'agent_message_chunk',
-                            'content': {'type': 'text', 'text': suffix},
-                        })
-                        turn.streamed_markdown += suffix
+                        self._emit_markdown(suffix, message_id=message_id, continuation=True)
                 elif not prefix:
                     self._emit_markdown(fallback)
                 elif fallback != prefix:
@@ -690,6 +745,7 @@ class AcpSession:
             # withheld, possibly stale DOM tail after publishing that text.
             turn.finished_stream_message_ids.add(message_id)
             turn.streamed_message_id = None
+            turn.stream_wire_id = None
             turn.streamed_blocks.clear()
             turn.streamed_snapshot_blocks.clear()
             turn.streamed_observed_text = ''
@@ -698,58 +754,48 @@ class AcpSession:
 
     def tool_request(self, request: Any, *, owner_turn: Turn | None = None, **kwargs: Any) -> Any:
         turn = owner_turn if owner_turn is not None else self.turn
-        calls, _, _, _ = pgc.request_calls(request)
-        tool_metadata: list[dict[str, str]] = []
-        for index, call in enumerate(calls):
-            self.tool_counter += 1
-            name = call.get('tool', '?') if isinstance(call, dict) else '?'
-            kind = {'read': 'read', 'find': 'search', 'tree': 'search',
-                    'edit': 'edit', 'write': 'edit', 'run': 'execute'}.get(name, 'other')
-            details = call if isinstance(call, dict) else {'tool': str(name)}
-            metadata = {
-                'toolCallId': f'{self.routing_id}-{self.tool_counter}',
-                'name': display_name(details), 'title': display_title(details, index), 'kind': kind,
-            }
-            tool_metadata.append(metadata)
-            self.turn_update(turn, {
-                'sessionUpdate': 'tool_call', **metadata, 'status': 'in_progress',
-                'rawInput': display_input(details),
-            })
-        # A batch may contain multiple independent side effects. Let the call
-        # already executing finish, but never start another after cancellation.
+        # Allocate and announce a tool only when its executor is entered, not
+        # when the batch is admitted. Steering can occur between two calls.
         executor = kwargs.get('tool_executor') or pgc.toolcall_lib.execute
 
         def execute_if_current(call: dict[str, Any], index: int) -> Any:
-            if turn is not None and turn.cancelled:
-                return {**pgc.skipped_result(call, index), 'error': 'skipped because ACP turn was cancelled'}
-            return executor(call, index)
-
-        if turn is not None:
-            kwargs['tool_executor'] = execute_if_current
-        try:
-            result = pgc.execute_web_session_request(request, self.routing_id, **kwargs)
-        except Exception as exc:
-            for metadata in tool_metadata:
+            with self.server.state_lock:
+                if turn is not None and turn.cancelled:
+                    return {**pgc.skipped_result(call, index), 'error': 'skipped because ACP turn was cancelled'}
+                self.tool_counter += 1
+                name = call.get('tool', '?')
+                kind = {'read': 'read', 'find': 'search', 'tree': 'search',
+                        'edit': 'edit', 'write': 'edit', 'run': 'execute'}.get(name, 'other')
+                metadata = {
+                    'toolCallId': f'{self.routing_id}-{self.tool_counter}',
+                    'name': display_name(call), 'title': display_title(call, index), 'kind': kind,
+                }
+                self.turn_update(turn, {
+                    'sessionUpdate': 'tool_call', **metadata, 'status': 'in_progress',
+                    'rawInput': display_input(call),
+                })
+            try:
+                item = executor(call, index)
+            except Exception as exc:
                 self.turn_update(turn, {
                     'sessionUpdate': 'tool_call_update', **metadata,
                     'status': 'failed', 'content': acp_content(f'Execution failed: {exc}'),
                 })
-            raise
-        results = result if isinstance(result, list) else [result]
-        for index, metadata in enumerate(tool_metadata):
-            item = results[index] if index < len(results) and isinstance(results[index], dict) else {
-                'ok': False, 'error': 'Skipped or missing tool result',
-            }
-            command_failed = calls[index].get('tool') == 'run' and item.get('exit_code', 0) != 0
+                raise
+            command_failed = name == 'run' and item.get('exit_code', 0) != 0
             success = item.get('ok') is True and not command_failed
-            name = calls[index].get('tool', '?')
             self.turn_update(turn, {
                 'sessionUpdate': 'tool_call_update', **metadata,
                 'status': 'completed' if success else 'failed',
                 'content': acp_content(display_output(name, item)),
                 'rawOutput': item,
             })
-        return result
+            return item
+
+        kwargs['tool_executor'] = execute_if_current
+        # Skips remain in the batch result and queue diagnostics. They never
+        # receive a misleading in-progress card in the ACP transcript.
+        return pgc.execute_web_session_request(request, self.routing_id, **kwargs)
 
     def ensure_watcher(self, interface: ChatGPTWeb) -> None:
         if self.watcher is None:
@@ -773,6 +819,7 @@ class AcpSession:
                     self.defer_tool_request(interface, web, snapshot, request, images, kwargs))
                     if threading.current_thread() is self.server.worker else None,
                 has_outstanding_tools=self.has_outstanding_tools,
+                queue_status=self.server.queue_status,
             )
 
     def restart_snapshot(self) -> dict[str, Any]:
@@ -1073,15 +1120,21 @@ class AcpSession:
             self.web.terminal_expectation = None
             turn.awaiting_assistant = True
             pending = list(self.web.pending_responses)
+            self.watcher.acknowledge_queue_delivery(self.web)
             if pending:
                 browser_prompt = ('[Tool results from the interrupted ACP turn; do not repeat completed calls.]\n'
                                   + '\n'.join(response.render().rstrip('\n') for response in pending)
                                   + '\n\n[Replacement user instruction]\n' + browser_prompt)
                 images = tuple(image for response in pending for image in response.images) + images
+                if any(response.queue_keys for response in pending) and turn.uncertain_start_submission is None:
+                    browser_prompt = 'PGC delivery ID: ' + secrets.token_hex(16) + '\n\n' + browser_prompt
             if turn.uncertain_start_submission is not None:
+                # Verify and record the original submission, including its original
+                # delivery ID. Never synthesize a replacement ID or replay Send.
+                browser_prompt = turn.uncertain_start_submission
                 if not (isinstance(latest, tuple) and latest[0] is not None
                         and latest[0] != turn.previous_user_id
-                        and interface.latest_user_matches_submission(self.web, turn.uncertain_start_submission) is True):
+                        and interface.latest_user_matches_submission(self.web, browser_prompt) is True):
                     raise RuntimeError('ChatGPT Send could not be verified after temporary limit; refusing to replay prompt')
                 turn.uncertain_start_submission = None
             else:
@@ -1094,6 +1147,7 @@ class AcpSession:
                     if exc.submission_uncertain:
                         turn.uncertain_start_submission = browser_prompt
                     raise
+            self.watcher.record_queue_submission(self.web, pending, browser_prompt, turn.previous_user_id)
             for response in pending:
                 response.set_status('[sent with replacement prompt]')
             self.web.pending_responses.clear()
@@ -1142,6 +1196,12 @@ class AcpSession:
         if turn is None or web is None:
             return
         latest = interface.latest_user_message(web)
+        if (self.watcher is not None and web.queue_acknowledgement is not None
+                and isinstance(latest, tuple) and len(latest) == 2
+                and latest[0] is not None and latest[0] != web.queue_acknowledgement.previous_user_message_id
+                and isinstance(latest[1], str)
+                and ChatGPTWeb.submission_text_matches(latest[1], web.queue_acknowledgement.submitted_text)):
+            self.watcher.confirm_queue_delivery(web)
         if turn.user_id is None and latest and latest[0] != turn.previous_user_id:
             turn.user_id = latest[0]
         elif turn.user_id is not None and latest and latest[0] != turn.user_id:
@@ -1194,6 +1254,9 @@ class AcpSession:
                       file=sys.stderr)
             return False
         text, message_id = result
+        if (self.watcher is not None and web.queue_acknowledgement is not None
+                and web.queue_acknowledgement.submitted_text == web.terminal_expectation.submitted_text):
+            self.watcher.confirm_queue_delivery(web)
         self.finish_dom_response(interface, web, text, message_id, from_transcript=True)
         web.terminal_expectation = None
         WebSessionWatcher.note_terminal_response(web)
@@ -1350,6 +1413,7 @@ class AcpServer:
         self.stopping = threading.Event()
         self.restarting = threading.Event()
         self.worker: threading.Thread | None = None
+        self.queue_status = QueueStatus()
         self.tool_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pgc-local-tool')
         self.browser_calls: queue.Queue = queue.Queue()
         self.input_buffer = bytearray()
@@ -1359,14 +1423,24 @@ class AcpServer:
         # A child interpreter gives the existing tool library its own cwd,
         # without changing the browser/reader process's working directory.
         module_dir = str(Path(pgc.toolcall_lib.__file__).resolve().parent)
-        code = ('import json,sys; sys.path.insert(0,sys.argv[1]); '
-                'from toolcall_lib import execute; '
-                'json.dump(execute(json.load(sys.stdin),int(sys.argv[2])),sys.stdout)')
-        proc = subprocess.run([sys.executable, '-c', code, module_dir, str(index)],
-                              input=json.dumps(call), text=True, capture_output=True, cwd=cwd)
-        if proc.returncode != 0:
-            return {**pgc.skipped_result(call, index), 'error': f'local tool process exited {proc.returncode}: {proc.stderr[-2000:]}'}
-        return json.loads(proc.stdout)
+        code = ('import json,sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); '
+                'import toolcall_lib; toolcall_lib.PROCESS_TELEMETRY_DIR = Path(sys.argv[3]); '
+                'json.dump(toolcall_lib.execute(json.load(sys.stdin),int(sys.argv[2])),sys.stdout)')
+        tracking = current_call.get()
+        with tempfile.TemporaryDirectory(prefix='pgc-tool-') as directory:
+            with subprocess.Popen([sys.executable, '-c', code, module_dir, str(index), directory],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, cwd=cwd) as proc:
+                if tracking is not None:
+                    tracking[0].observe_process(tracking[1], directory, proc.pid)
+                try:
+                    stdout, stderr = proc.communicate(input=json.dumps(call))
+                finally:
+                    if tracking is not None:
+                        tracking[0].end_process(tracking[1], directory)
+            if proc.returncode != 0:
+                return {**pgc.skipped_result(call, index), 'error': f'local tool process exited {proc.returncode}: {stderr[-2000:]}'}
+            return json.loads(stdout)
 
     def on_browser_thread(self, session: AcpSession, operation: Callable[[], Any]) -> Any:
         future = Future()
@@ -1417,10 +1491,11 @@ class AcpServer:
         return {
             'initialized': self.initialized, 'input_buffer': bytes(self.input_buffer),
             'sessions': [session.restart_snapshot() for session in self.sessions.values()],
-            'jobs': jobs,
+            'jobs': jobs, 'queue_status': self.queue_status.export(),
         }
 
     def restore_snapshot(self, state: dict[str, Any]) -> None:
+        self.queue_status.restore(state.get('queue_status', {}))
         self.initialized = state['initialized']
         self.input_buffer = bytearray(state['input_buffer'])
         self.sessions.clear()
@@ -1572,6 +1647,7 @@ class AcpServer:
                     '_meta': {
                         'steering': {'supported': True},
                         'pgc/steering': {'method': '_pgc/steer', 'interruptsTools': False},
+                        'pgc/queue_status': {'method': '_pgc/queue_status'},
                         **({'modelState': grok_compat_models()} if self.grok_compat else {}),
                     },
                 })
@@ -1675,6 +1751,11 @@ class AcpServer:
                     session.thinking_effort = value
                     self.persist_session(session)
                 self.respond(request_id, {'configOptions': session.config_options()})
+                return
+            if method == '_pgc/queue_status':
+                if is_request:
+                    session = self.get_session(params)
+                    self.respond(request_id, self.queue_status.snapshot(session.routing_id))
                 return
             if method == 'session/prompt':
                 if not is_request:
@@ -1810,6 +1891,7 @@ class AcpServer:
             session.closing = False
             return
         self.sessions.pop(session.session_id, None)
+        self.queue_status.forget(session.routing_id)
         for request_id in session.close_request_ids:
             self.respond(request_id, {})
         session.close_request_ids.clear()
