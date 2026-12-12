@@ -244,7 +244,7 @@ class AcpPresentationTests(unittest.TestCase):
                 'id': 'test', 'script': script}
         result = {'tool': 'run', 'id': 'test', 'ok': True, 'exit_code': 0,
                   'stdout': 'hello', 'stderr': ''}
-        with mock.patch.object(acp.pgc, 'execute_web_session_request', return_value=result):
+        with mock.patch.object(acp.pgc.toolcall_lib, 'execute', return_value=result):
             self.session.tool_request(call)
         start, finish = [event['params']['update'] for event in self.events()]
         self.assertEqual(start['title'], "bash: printf '%s\\n' 'hello world'")
@@ -258,46 +258,47 @@ class AcpPresentationTests(unittest.TestCase):
         self.assertEqual(finish['rawOutput']['exit_code'], 0)
         self.assertEqual(start['toolCallId'], finish['toolCallId'])
 
-    def test_batched_tools_have_distinct_output_and_skipped_call_is_failed(self):
+    def test_batched_tools_report_individual_lifetimes_and_do_not_announce_skips(self):
         calls = [
             {'tool': 'status', 'id': 'first'},
-            {'tool': 'run', 'id': 'second', 'script': 'printf hello'},
+            {'tool': 'run', 'id': 'second', 'script': 'printf hello', 'stop_on_error': True},
             {'tool': 'read', 'id': 'not-run', 'path': 'skipped.txt'},
         ]
         request = {'session': self.session.routing_id, 'calls': calls}
         results = [
             {'tool': 'status', 'id': 'first', 'ok': True, 'status': '## feature/acp'},
-            {'tool': 'run', 'id': 'second', 'ok': True, 'exit_code': 0,
+            {'tool': 'run', 'id': 'second', 'ok': False, 'error': 'failed',
              'stdout': 'hello', 'stderr': ''},
         ]
-        with mock.patch.object(acp.pgc, 'execute_web_session_request', return_value=results):
-            self.session.tool_request(request)
+        with mock.patch.object(acp.pgc.toolcall_lib, 'execute', side_effect=results) as executor:
+            batch = self.session.tool_request(request)
+        self.assertEqual(executor.call_count, 2)
+        self.assertTrue(batch[2]['skipped'])
         events = [event['params']['update'] for event in self.events()]
         self.assertEqual([event['sessionUpdate'] for event in events],
-                         ['tool_call'] * 3 + ['tool_call_update'] * 3)
-        self.assertEqual([event['status'] for event in events[3:]],
-                         ['completed', 'completed', 'failed'])
-        self.assertEqual(len({event['toolCallId'] for event in events[:3]}), 3)
-        for started, finished in zip(events[:3], events[3:], strict=True):
+                         ['tool_call', 'tool_call_update'] * 2)
+        self.assertEqual([event['status'] for event in events],
+                         ['in_progress', 'completed', 'in_progress', 'failed'])
+        self.assertNotEqual(events[0]['toolCallId'], events[2]['toolCallId'])
+        for started, finished in zip(events[::2], events[1::2], strict=True):
             for key in ('toolCallId', 'name', 'title', 'kind'):
                 self.assertEqual(started[key], finished[key])
-        self.assertEqual(events[3]['title'], 'Git status')
-        self.assertIn('feature/acp', events[3]['content'][0]['content']['text'])
-        self.assertIn('hello', events[4]['content'][0]['content']['text'])
-        self.assertIn('Skipped or missing', events[5]['content'][0]['content']['text'])
+        self.assertEqual(events[1]['title'], 'Git status')
+        self.assertIn('feature/acp', events[1]['content'][0]['content']['text'])
+        self.assertIn('failed', events[3]['content'][0]['content']['text'])
 
     def test_nonzero_command_exit_is_failed_even_if_transport_ok(self):
         call = {'session': self.session.routing_id, 'tool': 'run',
                 'id': 'failed', 'script': 'false'}
         result = {'tool': 'run', 'id': 'failed', 'ok': True, 'exit_code': 1,
                   'stdout': '', 'stderr': ''}
-        with mock.patch.object(acp.pgc, 'execute_web_session_request', return_value=result):
+        with mock.patch.object(acp.pgc.toolcall_lib, 'execute', return_value=result):
             self.session.tool_request(call)
         self.assertEqual(self.events()[-1]['params']['update']['status'], 'failed')
 
     def test_executor_error_preserves_tool_label(self):
         call = {'session': self.session.routing_id, 'tool': 'diff', 'id': 'review'}
-        with mock.patch.object(acp.pgc, 'execute_web_session_request', side_effect=RuntimeError('failed')):
+        with mock.patch.object(acp.pgc.toolcall_lib, 'execute', side_effect=RuntimeError('failed')):
             with self.assertRaisesRegex(RuntimeError, 'failed'):
                 self.session.tool_request(call)
         start, finish = [event['params']['update'] for event in self.events()]
@@ -513,7 +514,7 @@ class AcpStreamingTests(unittest.TestCase):
             {'id': 'first', 'userId': 'u1', 'blocks': first},
         ]
         self.session.observe_stream(interface)
-        with mock.patch.object(acp.pgc, 'execute_web_session_request', return_value={
+        with mock.patch.object(acp.pgc.toolcall_lib, 'execute', return_value={
             'ok': True, 'status': 'ready',
         }) as executor:
             interface.latest_assistant_snapshot.return_value = AssistantSnapshot('first', (code[0],))

@@ -633,7 +633,7 @@ class AcpServerTests(unittest.TestCase):
         interface.stop_button.assert_not_called()
         self.assertFalse(any(m.get('id') == 2 for m in self.messages()))
         updates = [m['params']['update'] for m in self.messages() if m.get('method') == 'session/update']
-        self.assertEqual([u['status'] for u in updates], ['in_progress', 'in_progress', 'completed', 'completed'])
+        self.assertEqual([u['status'] for u in updates], ['in_progress', 'completed', 'in_progress', 'completed'])
 
     def test_additive_steer_waits_for_assistant_and_settling_tool(self):
         session_id = self.new_session()
@@ -1093,7 +1093,7 @@ class AcpServerTests(unittest.TestCase):
         session_id = self.new_session()
         session = self.server.sessions[session_id]
         request = {'session': session.routing_id, 'id': 'inspect', 'tool': 'status'}
-        with mock.patch.object(acp.pgc, 'execute_web_session_request', return_value={
+        with mock.patch.object(acp.pgc.toolcall_lib, 'execute', return_value={
             'id': 'inspect', 'tool': 'status', 'ok': True,
         }) as executor:
             result = session.tool_request(request, announce=True)

@@ -744,58 +744,48 @@ class AcpSession:
 
     def tool_request(self, request: Any, *, owner_turn: Turn | None = None, **kwargs: Any) -> Any:
         turn = owner_turn if owner_turn is not None else self.turn
-        calls, _, _, _ = pgc.request_calls(request)
-        tool_metadata: list[dict[str, str]] = []
-        for index, call in enumerate(calls):
-            self.tool_counter += 1
-            name = call.get('tool', '?') if isinstance(call, dict) else '?'
-            kind = {'read': 'read', 'find': 'search', 'tree': 'search',
-                    'edit': 'edit', 'write': 'edit', 'run': 'execute'}.get(name, 'other')
-            details = call if isinstance(call, dict) else {'tool': str(name)}
-            metadata = {
-                'toolCallId': f'{self.routing_id}-{self.tool_counter}',
-                'name': display_name(details), 'title': display_title(details, index), 'kind': kind,
-            }
-            tool_metadata.append(metadata)
-            self.turn_update(turn, {
-                'sessionUpdate': 'tool_call', **metadata, 'status': 'in_progress',
-                'rawInput': display_input(details),
-            })
-        # A batch may contain multiple independent side effects. Let the call
-        # already executing finish, but never start another after cancellation.
+        # Allocate and announce a tool only when its executor is entered, not
+        # when the batch is admitted. Steering can occur between two calls.
         executor = kwargs.get('tool_executor') or pgc.toolcall_lib.execute
 
         def execute_if_current(call: dict[str, Any], index: int) -> Any:
-            if turn is not None and turn.cancelled:
-                return {**pgc.skipped_result(call, index), 'error': 'skipped because ACP turn was cancelled'}
-            return executor(call, index)
-
-        if turn is not None:
-            kwargs['tool_executor'] = execute_if_current
-        try:
-            result = pgc.execute_web_session_request(request, self.routing_id, **kwargs)
-        except Exception as exc:
-            for metadata in tool_metadata:
+            with self.server.state_lock:
+                if turn is not None and turn.cancelled:
+                    return {**pgc.skipped_result(call, index), 'error': 'skipped because ACP turn was cancelled'}
+                self.tool_counter += 1
+                name = call.get('tool', '?')
+                kind = {'read': 'read', 'find': 'search', 'tree': 'search',
+                        'edit': 'edit', 'write': 'edit', 'run': 'execute'}.get(name, 'other')
+                metadata = {
+                    'toolCallId': f'{self.routing_id}-{self.tool_counter}',
+                    'name': display_name(call), 'title': display_title(call, index), 'kind': kind,
+                }
+                self.turn_update(turn, {
+                    'sessionUpdate': 'tool_call', **metadata, 'status': 'in_progress',
+                    'rawInput': display_input(call),
+                })
+            try:
+                item = executor(call, index)
+            except Exception as exc:
                 self.turn_update(turn, {
                     'sessionUpdate': 'tool_call_update', **metadata,
                     'status': 'failed', 'content': acp_content(f'Execution failed: {exc}'),
                 })
-            raise
-        results = result if isinstance(result, list) else [result]
-        for index, metadata in enumerate(tool_metadata):
-            item = results[index] if index < len(results) and isinstance(results[index], dict) else {
-                'ok': False, 'error': 'Skipped or missing tool result',
-            }
-            command_failed = calls[index].get('tool') == 'run' and item.get('exit_code', 0) != 0
+                raise
+            command_failed = name == 'run' and item.get('exit_code', 0) != 0
             success = item.get('ok') is True and not command_failed
-            name = calls[index].get('tool', '?')
             self.turn_update(turn, {
                 'sessionUpdate': 'tool_call_update', **metadata,
                 'status': 'completed' if success else 'failed',
                 'content': acp_content(display_output(name, item)),
                 'rawOutput': item,
             })
-        return result
+            return item
+
+        kwargs['tool_executor'] = execute_if_current
+        # Skips remain in the batch result and queue diagnostics. They never
+        # receive a misleading in-progress card in the ACP transcript.
+        return pgc.execute_web_session_request(request, self.routing_id, **kwargs)
 
     def ensure_watcher(self, interface: ChatGPTWeb) -> None:
         if self.watcher is None:

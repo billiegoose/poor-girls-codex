@@ -116,6 +116,47 @@ class QueueStatusTests(unittest.TestCase):
         self.assertTrue(self.rows()['build']['delivered_to_chatgpt'])
         self.assertEqual(self.rows()['later']['delivery_id'], ChatGPTWeb.delivery_id(submitted))
 
+    def test_steer_between_real_queued_calls_preserves_execution_order(self):
+        release = Path(self.session.cwd) / 'release-first'
+        release_second = Path(self.session.cwd) / 'release-second'
+        self.addCleanup(release.touch)
+        self.addCleanup(release_second.touch)
+        self.session.stream_blocks('before-steer', [{'html': '<p>Starting build</p>'}], final=True)
+        self.dispatch({'tool': 'run', 'id': 'first', 'timeout_seconds': 15,
+                       'script': 'printf first; while ! test -e release-first; do sleep 0.1; done'},
+                      {'tool': 'run', 'id': 'second', 'timeout_seconds': 15,
+                       'script': 'printf second; while ! test -e release-second; do sleep 0.1; done'})
+
+        def updates():
+            return [event['params']['update'] for event in
+                    map(json.loads, self.output.getvalue().splitlines())
+                    if event.get('method') == 'session/update']
+
+        self.wait_until(lambda: self.rows()['first'].get('recent_stdout') == 'first')
+        self.assertEqual(self.rows()['second']['state'], 'queued')
+        self.assertEqual([u['sessionUpdate'] for u in updates()],
+                         ['agent_message_chunk', 'tool_call'])
+        first_id = updates()[-1]['toolCallId']
+        self.session.steering_submitted(self.root)
+        self.session.stream_blocks('after-steer', [{'html': '<p>Continuing</p>'}], final=True)
+        release.touch()
+        self.wait_until(lambda: self.rows()['second'].get('recent_stdout') == 'second')
+        events = updates()
+        self.assertEqual([u['sessionUpdate'] for u in events],
+                         ['agent_message_chunk', 'tool_call', 'agent_message_chunk',
+                          'tool_call_update', 'tool_call'])
+        self.assertEqual(events[2]['messageId'], 'after-steer')
+        self.assertEqual(events[3]['toolCallId'], first_id)
+        self.assertEqual(events[3]['status'], 'completed')
+        self.assertNotEqual(events[4]['toolCallId'], first_id)
+        self.assertEqual(events[4]['status'], 'in_progress')
+        self.assertEqual(self.rows()['first']['state'], 'completed')
+        release_second.touch()
+        self.session.async_batches[0][-1].result(timeout=5)
+        self.session.drain_tool_results()
+        self.assertEqual(updates()[-1]['toolCallId'], events[4]['toolCallId'])
+        self.assertEqual(updates()[-1]['status'], 'completed')
+
     def test_timeout_skip_summary_and_restart(self):
         self.dispatch({'tool': 'run', 'id': 'timeout', 'timeout_seconds': 1,
                        'script': 'printf before-timeout; sleep 10', 'stop_on_error': True},
