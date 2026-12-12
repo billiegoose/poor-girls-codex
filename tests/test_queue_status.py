@@ -144,6 +144,24 @@ class QueueStatusTests(unittest.TestCase):
         self.server.restore_snapshot(self.server.restart_snapshot())
         self.assertEqual(expected, self.snapshot())
 
+    def test_closed_output_streams_keep_tails_until_timeout(self):
+        self.dispatch({'tool': 'run', 'id': 'closed', 'timeout_seconds': 3,
+                       'script': 'printf closed-out; printf closed-err >&2; exec 1>&- 2>&-; exec sleep 20'})
+        self.wait_until(lambda: self.rows()['closed'].get('recent_stdout') == 'closed-out')
+        time.sleep(1.1)  # More than two former communicate polling intervals.
+        row = self.rows()['closed']
+        self.assertEqual(row['state'], 'running')
+        self.assertEqual(row['recent_stdout'], 'closed-out')
+        self.assertEqual(row['recent_stderr'], 'closed-err')
+        self.session.async_batches[0][-1].result(timeout=5)
+        self.session.drain_tool_results()
+        row = self.rows()['closed']
+        self.assertEqual(row['state'], 'failed')
+        self.assertIn('timed out', row['error'])
+        self.assertEqual(row['recent_stdout'], 'closed-out')
+        self.assertEqual(row['recent_stderr'], 'closed-err')
+        self.assertEqual(row['active_subprocesses'], [])
+
     def test_reader_path_does_not_require_browser_or_executor(self):
         registry = self.server.queue_status
         registry.admit(self.session.routing_id + '::child', [{'tool': 'run', 'id': 'child'}])

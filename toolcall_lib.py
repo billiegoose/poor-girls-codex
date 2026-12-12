@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import selectors
 import subprocess
 import sys
 import time
@@ -106,10 +107,10 @@ def run_process(
 
 def monitored_process(argv: list[str], *, stdin: str | None, cwd: str | None,
                       timeout: int, env: dict[str, str]) -> dict[str, Any]:
-    """Preserve pipe capture and timeouts while publishing bounded live tails.
+    """Drain pipes incrementally, publishing only changed, bounded output tails.
 
-    communicate() can be retried after TimeoutExpired without losing output.
-    Only the child interpreter touches its private diagnostic files.
+    Full capture is accumulated once for the ordinary tool result. Diagnostic
+    snapshots copy only a bounded suffix, even during a long silent period.
     """
     root = PROCESS_TELEMETRY_DIR
     assert root is not None
@@ -131,35 +132,85 @@ def monitored_process(argv: list[str], *, stdin: str | None, cwd: str | None,
                          'executable': Path(argv[0]).name, 'timeout_seconds': timeout,
                          'active': active}).encode())
 
-        def publish(stdout: bytes | str | None, stderr: bytes | str | None) -> None:
-            for name, value in [('stdout', stdout), ('stderr', stderr)]:
-                if isinstance(value, bytes):
-                    value = value[-2048:].decode(proc.encoding, errors='replace')
-                write_atomic(name, (value or '')[-1024:].encode('utf-8')[-1024:])
+        captured = {'stdout': bytearray(), 'stderr': bytearray()}
+        dirty = set(captured)
+
+        def publish() -> None:
+            for name in dirty:
+                # Slice bytes before decoding: never join or decode the entire
+                # capture just to refresh the 1 KiB diagnostic file.
+                tail = captured[name][-2048:].decode(proc.encoding, errors='replace')
+                write_atomic(name, tail.encode('utf-8')[-1024:])
+            dirty.clear()
 
         deadline = time.monotonic() + timeout
+        next_publish = time.monotonic() + 0.5
         try:
             report(True)
-            pending_input = stdin
-            while True:
-                try:
-                    stdout, stderr = proc.communicate(input=pending_input,
-                        timeout=max(0, min(0.5, deadline - time.monotonic())))
-                    publish(stdout, stderr)
-                    break
-                except subprocess.TimeoutExpired as exc:
-                    pending_input = None
-                    publish(exc.output, exc.stderr)
-                    report(proc.poll() is None)
-                    if time.monotonic() >= deadline:
-                        raise
+            with selectors.DefaultSelector() as selector:
+                for name, stream in [('stdout', proc.stdout), ('stderr', proc.stderr)]:
+                    os.set_blocking(stream.fileno(), False)
+                    selector.register(stream, selectors.EVENT_READ, name)
+                pending = memoryview(stdin.encode(proc.stdin.encoding, proc.stdin.errors)) if stdin is not None else None
+                if proc.stdin is not None:
+                    if pending:
+                        os.set_blocking(proc.stdin.fileno(), False)
+                        selector.register(proc.stdin, selectors.EVENT_WRITE, 'stdin')
+                    else:
+                        proc.stdin.close()
+
+                def close_stream(stream) -> None:
+                    selector.unregister(stream)
+                    stream.close()
+
+                while selector.get_map():
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    if now >= next_publish:
+                        publish()
+                        report(proc.poll() is None)
+                        next_publish = now + 0.5
+                    for key, _ in selector.select(max(0, min(deadline, next_publish) - now)):
+                        stream, name = key.fileobj, key.data
+                        if name == 'stdin':
+                            try:
+                                written = os.write(key.fd, pending[:65536])
+                                pending = pending[written:]
+                            except BlockingIOError:
+                                continue
+                            except BrokenPipeError:
+                                close_stream(stream)
+                                continue
+                            if not pending:
+                                close_stream(stream)
+                        else:
+                            try:
+                                chunk = os.read(key.fd, 65536)
+                            except BlockingIOError:
+                                continue
+                            if chunk:
+                                captured[name].extend(chunk)
+                                dirty.add(name)
+                            else:
+                                close_stream(stream)
+                # EOF is not process exit. Publish the final bytes before waiting
+                # for a child that deliberately closed both output streams.
+                publish()
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
         except BaseException:
             proc.kill()
             proc.wait()
             raise
         finally:
+            publish()
             report(False)
-        return {'exit_code': proc.returncode, 'stdout': stdout, 'stderr': stderr}
+
+        def text_output(name: str) -> str:
+            # Match subprocess.run(text=True), including universal newlines.
+            return captured[name].decode(proc.encoding, proc.errors or 'strict').replace('\r\n', '\n').replace('\r', '\n')
+
+        return {'exit_code': proc.returncode, 'stdout': text_output('stdout'), 'stderr': text_output('stderr')}
 
 
 def require(call: dict[str, Any], key: str) -> Any:
