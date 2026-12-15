@@ -16,7 +16,7 @@ from typing import Any
 
 SESSION_ID_PATTERN = re.compile(r'pgc-[0-9a-f]{24}\Z')
 ROUTING_ID_PATTERN = re.compile(r'acp-[0-9a-f]{24}\Z')
-THINKING_EFFORTS = {'instant', 'medium', 'high'}
+THINKING_EFFORTS = {'none', 'instant', 'medium', 'high'}
 
 
 def default_store_directory() -> Path:

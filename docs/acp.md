@@ -15,9 +15,9 @@ To use a different Chrome CDP endpoint, add `--cdp-url` and the URL as two addit
 
 ## Thinking Effort
 
-PGC exposes **Thinking Effort** in T3 Code's model options through ACP's `thought_level` configuration category: **Instant | Medium | High**. New ACP sessions default to **High**. Each session retains its own selection, including for its subagent conversations.
+PGC exposes **Thinking Effort** in T3 Code's model options through ACP's `thought_level` configuration category: **None | Instant | Medium | High**. New ACP sessions default to **High**. Each session retains its own selection, including for its subagent conversations.
 
-The selection is applied through ChatGPT's model-picker effort slider before each browser submission, including the initial prompt, follow-ups, and tool results. Changes made during generation take effect on the next submission. PGC verifies the selected label before sending; an unavailable or unsupported picker causes an error on prompt startup, or a delivery retry for tool results. This requires the ChatGPT UI with the three-position Instant/Medium/High slider.
+Selecting **None** explicitly disables PGC's effort override: it skips the ChatGPT model-picker interaction entirely and leaves the UI's current/default effort unchanged. This is useful when the picker UI changes or when ChatGPT should control effort itself. Instant, Medium, and High are applied through ChatGPT's model-picker effort control before each browser submission, including the initial prompt, follow-ups, and tool results. Changes made during generation take effect on the next submission. PGC verifies the selected label before sending; an unavailable or unsupported picker causes an error on prompt startup, or a delivery retry for tool results.
 
 ACP clients receive `configOptions` from `session/new` and can change the value without starting a browser:
 
@@ -25,7 +25,7 @@ ACP clients receive `configOptions` from `session/new` and can change the value 
 {"jsonrpc":"2.0","id":2,"method":"session/set_config_option","params":{"sessionId":"pgc-…","configId":"thinking_effort","value":"high"}}
 ```
 
-The response contains the complete updated `configOptions`. Supported values are `instant`, `medium`, and `high`.
+The response contains the complete updated `configOptions`. Supported values are `none`, `instant`, `medium`, and `high`.
 
 ## Tool-result delivery and diagnostics
 

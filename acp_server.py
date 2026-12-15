@@ -45,6 +45,7 @@ _PULL_REQUEST_LINKING_CLOSE = {'</pull_request_linking>', r'\</pull_request_link
 _TRANSCRIPT_CHECK_INTERVAL = 15.0
 _TRANSCRIPT_REQUEST_TIMEOUT_MS = 5_000
 _GROK_COMPAT_MODEL_ID = 'pgc-chatgpt'
+ACP_THINKING_EFFORTS = {'none': 'None', **THINKING_EFFORTS}
 
 
 def grok_compat_models(effort: str = 'high') -> dict[str, Any]:
@@ -61,7 +62,7 @@ def grok_compat_models(effort: str = 'high') -> dict[str, Any]:
                 'reasoningEffort': effort,
                 'reasoningEfforts': [
                     {'value': value, 'label': label, 'isDefault': value == 'high'}
-                    for value, label in THINKING_EFFORTS.items()
+                    for value, label in ACP_THINKING_EFFORTS.items()
                 ],
             },
         }],
@@ -158,18 +159,19 @@ class AcpSession:
             'category': 'thought_level', 'type': 'select',
             'description': 'ChatGPT thinking effort. Changes apply to the next browser submission.',
             'currentValue': self.thinking_effort,
-            'options': [{'value': value, 'name': name} for value, name in THINKING_EFFORTS.items()],
+            'options': [{'value': value, 'name': name} for value, name in ACP_THINKING_EFFORTS.items()],
         }]
 
     def sync_thinking_effort(self) -> None:
         # Called on the browser worker, including before tool-result delivery.
         # In-flight generations keep their effort; the next submission uses
         # the latest selection, including in this session's subagent tabs.
+        browser_effort = None if self.thinking_effort == 'none' else self.thinking_effort
         if self.web is not None:
-            self.web.thinking_effort = self.thinking_effort
+            self.web.thinking_effort = browser_effort
         if self.watcher is not None:
             for web in self.watcher.sessions.values():
-                web.thinking_effort = self.thinking_effort
+                web.thinking_effort = browser_effort
 
     def validate(self, request: Any) -> None:
         pgc.validate_web_session_request(request, self.routing_id)
@@ -1059,7 +1061,7 @@ class AcpSession:
                     raise RuntimeError(
                         'Reopened ChatGPT conversation does not match the persisted ACP session'
                     )
-            web.thinking_effort = self.thinking_effort
+            web.thinking_effort = None if self.thinking_effort == 'none' else self.thinking_effort
             self.watcher.sessions[web.conversation_id] = web
             try:
                 self.watcher.bind_routing_session(web, self.routing_id)
@@ -1089,7 +1091,7 @@ class AcpSession:
         if self.web is None:
             web = interface.create_root_conversation(
                 self.bootstrap(browser_prompt),
-                thinking_effort=self.thinking_effort,
+                thinking_effort=None if self.thinking_effort == 'none' else self.thinking_effort,
                 images=images,
                 should_abort=should_abort,
                 on_login_required=self.notify_login_required,
@@ -1728,8 +1730,8 @@ class AcpServer:
                     raise ValueError('_meta must be an object')
                 effort = meta.get('reasoningEffort')
                 if effort is not None:
-                    if not isinstance(effort, str) or effort not in THINKING_EFFORTS:
-                        raise ValueError('Thinking Effort must be instant, medium, or high')
+                    if not isinstance(effort, str) or effort not in ACP_THINKING_EFFORTS:
+                        raise ValueError('Thinking Effort must be none, instant, medium, or high')
                     with self.state_lock:
                         session.thinking_effort = effort
                         self.persist_session(session)
@@ -1745,8 +1747,8 @@ class AcpServer:
                 if params.get('configId') != 'thinking_effort':
                     raise ValueError('Unknown configId')
                 value = params.get('value')
-                if not isinstance(value, str) or value not in THINKING_EFFORTS:
-                    raise ValueError('Thinking Effort must be instant, medium, or high')
+                if not isinstance(value, str) or value not in ACP_THINKING_EFFORTS:
+                    raise ValueError('Thinking Effort must be none, instant, medium, or high')
                 with self.state_lock:
                     session.thinking_effort = value
                     self.persist_session(session)

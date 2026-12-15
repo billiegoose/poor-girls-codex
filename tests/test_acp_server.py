@@ -99,7 +99,7 @@ class AcpServerTests(unittest.TestCase):
         self.assertEqual(models, created['result']['models'])
         self.assertEqual(models['currentModelId'], 'pgc-chatgpt')
         model = models['availableModels'][0]
-        self.assertEqual([item['value'] for item in model['_meta']['reasoningEfforts']], ['instant', 'medium', 'high'])
+        self.assertEqual([item['value'] for item in model['_meta']['reasoningEfforts']], ['none', 'instant', 'medium', 'high'])
         self.assertEqual(initial['result']['agentInfo']['name'], 'poor-girls-codex')
         self.assertEqual(initial['result']['authMethods'], [])
         self.server.handle({'jsonrpc': '2.0', 'id': 2, 'method': 'session/unstable_set_model', 'params': {
@@ -158,6 +158,7 @@ class AcpServerTests(unittest.TestCase):
             'description': 'ChatGPT thinking effort. Changes apply to the next browser submission.',
             'currentValue': 'high',
             'options': [
+                {'value': 'none', 'name': 'None'},
                 {'value': 'instant', 'name': 'Instant'},
                 {'value': 'medium', 'name': 'Medium'},
                 {'value': 'high', 'name': 'High'},
@@ -169,7 +170,7 @@ class AcpServerTests(unittest.TestCase):
         other_id = self.new_session()
         session = self.server.sessions[session_id]
         session.turn = acp.Turn(10, 'Working')
-        for effort in ('instant', 'high', 'medium'):
+        for effort in ('instant', 'high', 'medium', 'none'):
             with self.subTest(effort=effort):
                 self.server.handle({
                     'jsonrpc': '2.0', 'id': 2, 'method': 'session/set_config_option',
@@ -223,6 +224,11 @@ class AcpServerTests(unittest.TestCase):
         self.assertEqual(root.thinking_effort, 'instant')
         self.assertEqual(child.thinking_effort, 'instant')
         interface.submit.assert_called_once_with(root, 'Follow up')
+
+        session.thinking_effort = 'none'
+        session.sync_thinking_effort()
+        self.assertIsNone(root.thinking_effort)
+        self.assertIsNone(child.thinking_effort)
 
     def test_strip_pull_request_linking_preserves_unrelated_text(self):
         prompt = (

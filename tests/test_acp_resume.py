@@ -46,17 +46,18 @@ class AcpResumeTests(unittest.TestCase):
     def test_persistent_id_and_settings_survive_separate_servers(self) -> None:
         original = self.new_session()
         self.request(self.server, 'session/set_config_option', {
-            'sessionId': original.session_id, 'configId': 'thinking_effort', 'value': 'medium',
+            'sessionId': original.session_id, 'configId': 'thinking_effort', 'value': 'none',
         })
         record = self.store.load(original.session_id)
         self.assertEqual(record['routingId'], original.routing_id)
-        self.assertEqual(record['thinkingEffort'], 'medium')
+        self.assertEqual(record['thinkingEffort'], 'none')
         new_server = self.make_server()
         result = self.resume(new_server, original.session_id)
-        self.assertEqual(result['result']['configOptions'][0]['currentValue'], 'medium')
+        self.assertEqual(result['result']['configOptions'][0]['currentValue'], 'none')
         resumed = new_server.sessions[original.session_id]
         self.assertEqual((resumed.session_id, resumed.routing_id, resumed.cwd),
                          (original.session_id, original.routing_id, original.cwd))
+        self.assertEqual(resumed.thinking_effort, 'none')
         self.assertIsNone(new_server.worker)
         self.assertIsNone(resumed.web)
         self.assertIsNone(resumed.turn)

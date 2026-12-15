@@ -212,6 +212,24 @@ class ChatGPTWebTests(unittest.TestCase):
         order.compose.assert_not_called()
         order.send.assert_not_called()
 
+    def test_submit_with_no_effort_override_skips_model_picker(self) -> None:
+        interface = web.ChatGPTWeb()
+        session = web.WebSession('root', 'Root', mock.Mock(), thinking_effort=None)
+        interface.set_thinking_effort = mock.Mock()
+        interface.set_composer_text = mock.Mock()
+        interface.composer_text = mock.Mock(return_value='PROMPT')
+        button = mock.Mock()
+        button.count.return_value = 1
+        button.last.is_enabled.return_value = True
+        button.last.evaluate = mock.Mock()
+        interface.send_button = mock.Mock(return_value=button)
+
+        interface.submit(session, 'PROMPT')
+
+        interface.set_thinking_effort.assert_not_called()
+        interface.set_composer_text.assert_called_once_with(session, 'PROMPT')
+        button.last.evaluate.assert_called_once_with('element => element.click()')
+
     def test_image_loader_checks_signature_and_size(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'diagram.png'

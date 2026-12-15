@@ -236,7 +236,7 @@ PGC has three currently supported execution configurations. **T3 Code / ACP is a
 | ACP `session/load` / transcript replay to the client | — | — | ❌ |
 | ACP checkpoint rollback | — | — | ❌ |
 | ACP `session/cancel` to stop generation | — | — | ⚠️ |
-| Configure thinking effort from the client (Instant / Medium / High) | — | — | ✅ |
+| Configure thinking effort from the client (None / Instant / Medium / High) | — | — | ✅ |
 | Switch the underlying ChatGPT model from the client | — | — | ❌ |
 | Send tool-call progress and results to the client | — | — | ✅ |
 | Stream intermediate assistant prose to the client | — | — | ❌ |
