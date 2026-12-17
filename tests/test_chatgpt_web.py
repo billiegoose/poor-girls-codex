@@ -163,7 +163,7 @@ class ChatGPTWebTests(unittest.TestCase):
                 page.get_by_role.assert_any_call('button', name='Select ChatGPT model', exact=True)
                 menu.get_by_role.assert_called_once_with('menuitem', name='Power', exact=True)
                 self.assertEqual(power.press.call_args_list, [mock.call(key, timeout=5_000) for key in keys])
-                button.filter.return_value.wait_for.assert_called_once_with(state='visible', timeout=5_000)
+                button.filter.return_value.wait_for.assert_called_once_with(state='visible', timeout=30_000)
                 button.press.assert_called_once_with('Escape', timeout=5_000)
                 menu.wait_for.assert_called_once_with(state='hidden', timeout=5_000)
 

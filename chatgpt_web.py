@@ -1558,7 +1558,7 @@ class ChatGPTWeb:
             delta = target - int(current)
             for _ in range(abs(delta)):
                 power.press('ArrowRight' if delta > 0 else 'ArrowLeft', timeout=5_000)
-            selected.wait_for(state='visible', timeout=5_000)
+            selected.wait_for(state='visible', timeout=30_000)
         finally:
             button.press('Escape', timeout=5_000)
             menu.wait_for(state='hidden', timeout=5_000)
