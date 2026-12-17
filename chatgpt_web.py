@@ -1548,16 +1548,27 @@ class ChatGPTWeb:
             power.wait_for(state='visible', timeout=5_000)
             # The slider thumb is aria-hidden; its containing menuitem owns
             # keyboard interaction. Do not drag it or depend on coordinates.
-            slider = power.locator('[role="slider"]')
+            # Wait for the slider's complete state, not merely its container.
+            slider_selector = '[role="slider"][aria-valuemin][aria-valuemax][aria-valuenow]'
+            slider = power.locator(slider_selector)
+            slider.wait_for(state='attached', timeout=30_000)
             minimum = slider.get_attribute('aria-valuemin')
             maximum = slider.get_attribute('aria-valuemax')
             current = slider.get_attribute('aria-valuenow')
             if minimum != '0' or maximum != '2' or current not in ('0', '1', '2'):
                 raise RuntimeError(f'{session.label}: unsupported ChatGPT thinking-effort slider')
             target = tuple(THINKING_EFFORTS).index(effort)
-            delta = target - int(current)
-            for _ in range(abs(delta)):
-                power.press('ArrowRight' if delta > 0 else 'ArrowLeft', timeout=5_000)
+            position = int(current)
+            while position != target:
+                direction = 1 if target > position else -1
+                next_position = position + direction
+                power.press('ArrowRight' if direction > 0 else 'ArrowLeft', timeout=5_000)
+                # A completed keypress does not imply that React has applied it.
+                # Resolve a fresh locator so this also survives slider rerenders.
+                power.locator(
+                    f'[role="slider"][aria-valuemin="0"][aria-valuemax="2"][aria-valuenow="{next_position}"]'
+                ).wait_for(state='attached', timeout=30_000)
+                position = next_position
             selected.wait_for(state='visible', timeout=30_000)
         finally:
             button.press('Escape', timeout=5_000)

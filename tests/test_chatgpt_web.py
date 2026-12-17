@@ -156,16 +156,58 @@ class ChatGPTWebTests(unittest.TestCase):
                 page.get_by_role.side_effect = [button, menu]
                 button.filter.return_value.count.return_value = 0
                 power = menu.get_by_role.return_value
-                power.locator.return_value.get_attribute.side_effect = ['0', '2', current]
+                slider = mock.Mock()
+                slider.get_attribute.side_effect = ['0', '2', current]
+                order = mock.Mock()
+                power.press = order.press
+                power.locator.side_effect = [slider] + [order.state] * len(keys)
+                button.filter.return_value.wait_for = order.confirm
 
                 interface.set_thinking_effort(web.WebSession('root', 'Root', page), effort)
 
                 page.get_by_role.assert_any_call('button', name='Select ChatGPT model', exact=True)
                 menu.get_by_role.assert_called_once_with('menuitem', name='Power', exact=True)
-                self.assertEqual(power.press.call_args_list, [mock.call(key, timeout=5_000) for key in keys])
+                slider.wait_for.assert_called_once_with(state='attached', timeout=30_000)
+                position = int(current)
+                expected_locators = [mock.call('[role="slider"][aria-valuemin][aria-valuemax][aria-valuenow]')]
+                expected_order = []
+                for key in keys:
+                    position += 1 if key == 'ArrowRight' else -1
+                    expected_locators.append(mock.call(
+                        f'[role="slider"][aria-valuemin="0"][aria-valuemax="2"][aria-valuenow="{position}"]'
+                    ))
+                    expected_order.extend([
+                        mock.call.press(key, timeout=5_000),
+                        mock.call.state.wait_for(state='attached', timeout=30_000),
+                    ])
+                expected_order.append(mock.call.confirm(state='visible', timeout=30_000))
+                self.assertEqual(power.locator.call_args_list, expected_locators)
+                self.assertEqual(order.mock_calls, expected_order)
                 button.filter.return_value.wait_for.assert_called_once_with(state='visible', timeout=30_000)
                 button.press.assert_called_once_with('Escape', timeout=5_000)
                 menu.wait_for.assert_called_once_with(state='hidden', timeout=5_000)
+
+    def test_thinking_effort_stops_when_intermediate_state_is_not_acknowledged(self) -> None:
+        interface = web.ChatGPTWeb()
+        page = mock.Mock()
+        button, menu = mock.Mock(), mock.Mock()
+        page.get_by_role.side_effect = [button, menu]
+        button.filter.return_value.count.return_value = 0
+        power = menu.get_by_role.return_value
+        slider, pending_state = mock.Mock(), mock.Mock()
+        slider.get_attribute.side_effect = ['0', '2', '0']
+        power.locator.side_effect = [slider, pending_state]
+        failure = TimeoutError('slider did not acknowledge first keypress')
+        pending_state.wait_for.side_effect = failure
+
+        with self.assertRaises(TimeoutError) as caught:
+            interface.set_thinking_effort(web.WebSession('root', 'Root', page), 'high')
+
+        self.assertIs(caught.exception, failure)
+        power.press.assert_called_once_with('ArrowRight', timeout=5_000)
+        button.filter.return_value.wait_for.assert_not_called()
+        button.press.assert_called_once_with('Escape', timeout=5_000)
+        menu.wait_for.assert_called_once_with(state='hidden', timeout=5_000)
 
     def test_thinking_effort_already_selected_keeps_menu_closed(self) -> None:
         interface = web.ChatGPTWeb()
