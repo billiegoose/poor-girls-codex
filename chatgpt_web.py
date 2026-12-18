@@ -26,13 +26,37 @@ USER_SELECTOR = '[data-message-author-role="user"]'
 NEW_MESSAGE_SELECTOR = '[data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]'
 NEW_ASSISTANT_SELECTOR = '[data-chatgpt-search-unit-key$=":assistant"]'
 NEW_USER_SELECTOR = '[data-chatgpt-search-unit-key$=":user"]'
+CURRENT_MESSAGE_SELECTOR = '[data-message-role="user"], [data-message-role="assistant"]'
+CURRENT_ASSISTANT_SELECTOR = '[data-message-role="assistant"]'
+CURRENT_USER_SELECTOR = '[data-message-role="user"]'
 COMPOSER_SELECTOR = '#prompt-textarea'
 NEW_COMPOSER_SELECTOR = '[data-chatgpt-composer] [contenteditable="true"][role="textbox"]'
+CURRENT_COMPOSER_SELECTOR = (
+    'textarea[data-mobile-composer-prompt], [contenteditable="true"][data-composer-markdown]'
+)
+# Keep the same control candidates for terminal-browser's reads and clicks.
+COMPOSER_QUERY_SELECTOR = ', '.join((
+    COMPOSER_SELECTOR, NEW_COMPOSER_SELECTOR, CURRENT_COMPOSER_SELECTOR,
+    '[contenteditable="true"][role="textbox"][aria-label="Ask ChatGPT"]',
+    '[contenteditable="true"][role="textbox"][aria-label="Chat with ChatGPT"]',
+    '[contenteditable="true"][role="textbox"][aria-label="Work with ChatGPT"]',
+    'textarea[aria-label="Ask ChatGPT"]', 'textarea[aria-label="Chat with ChatGPT"]',
+    'textarea[aria-label="Work with ChatGPT"]',
+))
 SEND_SELECTOR = 'button[data-testid="send-button"]'
 STOP_SELECTOR = 'button[data-testid="stop-button"]'
+SEND_BUTTON_SELECTOR = ', '.join((SEND_SELECTOR, 'button[aria-label="Send prompt"]',
+    'button[aria-label="Send"]', 'button[aria-label="Send message"]'))
+STOP_BUTTON_SELECTOR = ', '.join((STOP_SELECTOR, 'button[aria-label="Stop answering"]',
+    'button[aria-label="Stop"]', 'button[aria-label="Stop generating"]'))
+ASSISTANT_BODY_SELECTOR = (
+    '[data-markdown-text-style="assistant-message"], .markdown, '
+    '[data-response-body], [data-assistant-markdown-root]'
+)
+USER_BODY_SELECTOR = '[data-user-message-copy]'
 ASSISTANT_START_SELECTOR = (
-    f'{ASSISTANT_SELECTOR}, {NEW_ASSISTANT_SELECTOR}, '
-    f'{STOP_SELECTOR}, button[aria-label="Stop"]'
+    f'{ASSISTANT_SELECTOR}, {NEW_ASSISTANT_SELECTOR}, {CURRENT_ASSISTANT_SELECTOR}, '
+    f'{STOP_BUTTON_SELECTOR}'
 )
 DEFAULT_CDP_URL = 'http' + '://127.0.0.1:9222'
 THINKING_EFFORTS = {'instant': 'Instant', 'medium': 'Medium', 'high': 'High'}
@@ -84,19 +108,20 @@ CHATGPT_AUTH_STATE_SCRIPT = r"""(async () => {
 ACP_STREAM_OBSERVER_SCRIPT = r"""(options) => {
     const finalId = options?.finalId ?? null;
     const expectedUserId = options?.userId ?? null;
-    const KEY = '__poorGirlsCodexAcpStreamV2';
-    const selector = '[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"]';
-    const userSelector = '[data-message-author-role="user"], [data-chatgpt-search-unit-key$=":user"]';
+    const KEY = '__poorGirlsCodexAcpStreamV3';
+    const selector = '[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"], [data-message-role="assistant"]';
+    const userSelector = '[data-message-author-role="user"], [data-chatgpt-search-unit-key$=":user"], [data-message-role="user"]';
     const blocksSelector = 'p,h1,h2,h3,h4,h5,h6,pre,ul,ol,table,blockquote,hr';
     const blocksTags = new Set(['P','H1','H2','H3','H4','H5','H6','PRE','UL','OL','TABLE','BLOCKQUOTE','HR']);
     const skip = new Set(['BUTTON','SCRIPT','STYLE','SVG','NOSCRIPT']);
     const messageId = node => node.getAttribute('data-message-id') ||
         (node.getAttribute('data-chatgpt-search-message-ids') || '').trim().split(/\s+/)[0] ||
-        node.querySelector('[data-chatgpt-selection-message-id]')?.getAttribute('data-chatgpt-selection-message-id');
+        node.querySelector('[data-chatgpt-selection-message-id]')?.getAttribute('data-chatgpt-selection-message-id') ||
+        (node.hasAttribute('data-message-role') ? node.id : null);
     const read = node => {
         const id = messageId(node);
         const body = node.querySelector('[data-markdown-text-style="assistant-message"], .markdown') ||
-            node.querySelector('[data-response-body]') || node;
+            node.querySelector('[data-response-body], [data-assistant-markdown-root]') || node;
         const text = (body.innerText || '').trim();
         if (!id || !text) return null;
         const blocks = [];
@@ -167,7 +192,9 @@ ACP_STREAM_OBSERVER_SCRIPT = r"""(options) => {
             })) capture();
         });
         state.observer.observe(document.body, {subtree:true, childList:true, characterData:true, attributes:true,
-            attributeFilter:['class','href','style','hidden']});
+            attributeFilter:['class','href','style','hidden','id','data-message-id',
+                'data-chatgpt-search-message-ids','data-chatgpt-selection-message-id',
+                'data-message-author-role','data-chatgpt-search-unit-key','data-message-role']});
         window[KEY] = state;
         capture();
     }
@@ -736,11 +763,16 @@ class ChatGPTWeb:
         selected = message.locator('[data-chatgpt-selection-message-id]')
         if selected.count() > 0:
             return selected.last.get_attribute('data-chatgpt-selection-message-id')
+        if message.get_attribute('data-message-role') in {'user', 'assistant'}:
+            return message.get_attribute('id') or None
         return None
 
     @staticmethod
     def message_role(message: Any) -> str | None:
         role = message.get_attribute('data-message-author-role')
+        if role in {'user', 'assistant'}:
+            return role
+        role = message.get_attribute('data-message-role')
         if role in {'user', 'assistant'}:
             return role
         search_key = message.get_attribute('data-chatgpt-search-unit-key') or ''
@@ -765,7 +797,15 @@ class ChatGPTWeb:
             'user': NEW_USER_SELECTOR,
             'assistant': NEW_ASSISTANT_SELECTOR,
         }[role]
-        return page.locator(new_selector)
+        new_messages = page.locator(new_selector)
+        if new_messages.count() > 0:
+            return new_messages
+        current_selector = {
+            None: CURRENT_MESSAGE_SELECTOR,
+            'user': CURRENT_USER_SELECTOR,
+            'assistant': CURRENT_ASSISTANT_SELECTOR,
+        }[role]
+        return page.locator(current_selector)
 
     @staticmethod
     def strip_json_closing_fence(source: str) -> str:
@@ -858,7 +898,7 @@ class ChatGPTWeb:
                     pass
 
             from acp_markdown import html_to_markdown
-            blocks = message.locator('.markdown')
+            blocks = message.locator(ASSISTANT_BODY_SELECTOR)
             if not blocks.count():
                 return None
             rendered = [html_to_markdown(blocks.nth(i).inner_html()) for i in range(blocks.count())]
@@ -878,9 +918,11 @@ class ChatGPTWeb:
     def visible_assistant_message_ids(self, session: WebSession) -> set[str]:
         """Assistant IDs actually mounted in the transcript (not hidden interim nodes)."""
         values = session.page.evaluate("""() => Array.from(document.querySelectorAll(
-            '[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"]'
+            '[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"], [data-message-role="assistant"]'
         )).map(node => node.getAttribute('data-message-id') ||
-            (node.getAttribute('data-chatgpt-search-message-ids') || '').trim().split(/\\s+/)[0]
+            (node.getAttribute('data-chatgpt-search-message-ids') || '').trim().split(/\\s+/)[0] ||
+            node.querySelector('[data-chatgpt-selection-message-id]')?.getAttribute('data-chatgpt-selection-message-id') ||
+            (node.hasAttribute('data-message-role') ? node.id : null)
         ).filter(Boolean)""")
         return set(values) if isinstance(values, list) else set()
 
@@ -1335,6 +1377,11 @@ class ChatGPTWeb:
 
     @staticmethod
     def rendered_message_text(message: Any) -> str:
+        role = message.get_attribute('data-message-role')
+        if role in {'user', 'assistant'}:
+            body = message.locator(ASSISTANT_BODY_SELECTOR if role == 'assistant' else USER_BODY_SELECTOR)
+            if body.count() > 0:
+                return '\n\n'.join(body.all_inner_texts()).strip()
         text = message.inner_text()
         toggles = message.locator('button[data-testid="collapsible-user-message-toggle"]')
         # Read each collection in one DOM operation. Hover controls can
@@ -1488,14 +1535,26 @@ class ChatGPTWeb:
         composer = page.locator(NEW_COMPOSER_SELECTOR)
         if composer.count() > 0:
             return composer
-        return page.get_by_role('textbox', name='Ask ChatGPT', exact=True)
+        composer = page.locator(CURRENT_COMPOSER_SELECTOR)
+        if composer.count() > 0:
+            return composer
+        composer = page.get_by_role('textbox', name='Ask ChatGPT', exact=True)
+        if composer.count() > 0:
+            return composer
+        composer = page.get_by_role('textbox', name='Chat with ChatGPT', exact=True)
+        if composer.count() > 0:
+            return composer
+        return page.get_by_role('textbox', name='Work with ChatGPT', exact=True)
 
     @staticmethod
     def send_button(page: Any) -> Any:
         button = page.locator(SEND_SELECTOR)
         if button.count() > 0:
             return button
-        button = page.get_by_role('button', name='Send prompt')
+        button = page.get_by_role('button', name='Send prompt', exact=True)
+        if button.count() > 0:
+            return button
+        button = page.get_by_role('button', name='Send message', exact=True)
         if button.count() > 0:
             return button
         return page.get_by_role('button', name='Send', exact=True)
@@ -1506,6 +1565,9 @@ class ChatGPTWeb:
         if button.count() > 0:
             return button
         button = page.get_by_role('button', name='Stop answering', exact=True)
+        if button.count() > 0:
+            return button
+        button = page.get_by_role('button', name='Stop generating', exact=True)
         if button.count() > 0:
             return button
         return page.get_by_role('button', name='Stop', exact=True)
@@ -1525,7 +1587,7 @@ class ChatGPTWeb:
             raise ChatGPTPageError(message.strip()) from None
 
     def set_thinking_effort(self, session: WebSession, effort: str) -> None:
-        """Select and verify the three-position ChatGPT thinking-effort slider."""
+        """Select and verify ChatGPT's three- or five-position power slider."""
         if effort not in THINKING_EFFORTS:
             raise ValueError(f'Unknown ChatGPT thinking effort: {effort}')
         label = THINKING_EFFORTS[effort]
@@ -1537,12 +1599,28 @@ class ChatGPTWeb:
         except Exception:
             self.raise_for_page_error(session.page)
             raise
-        selected = button.filter(has_text=re.compile(rf'{label}\s*$'))
+        selected_effort = button.get_attribute('data-selected-reasoning-effort')
+        if isinstance(selected_effort, str):
+            # While the picker is open its text can be just "Select model".
+            # The selected-effort attribute remains stable across that change.
+            value = 'none' if effort == 'instant' else effort
+            selected = button.and_(session.page.locator(f'[data-selected-reasoning-effort="{value}"]'))
+        else:
+            selected = button.filter(has_text=re.compile(rf'{label}\s*$'))
         if selected.count() > 0:
             return
 
         button.evaluate('element => element.click()')
-        menu = session.page.get_by_role('menu', name='Select ChatGPT model', exact=True)
+        menu_id = button.get_attribute('aria-controls')
+        button_id = button.get_attribute('id')
+        if isinstance(menu_id, str) and menu_id:
+            # The popup now takes its name from the trigger's current text,
+            # rather than the trigger's "Select ChatGPT model" aria-label.
+            menu = session.page.locator(f'[role="menu"][id={json.dumps(menu_id)}]')
+        elif isinstance(button_id, str) and button_id:
+            menu = session.page.locator(f'[role="menu"][aria-labelledby~={json.dumps(button_id)}]')
+        else:
+            menu = session.page.get_by_role('menu', name='Select ChatGPT model', exact=True)
         try:
             power = menu.get_by_role('menuitem', name='Power', exact=True)
             power.wait_for(state='visible', timeout=5_000)
@@ -1555,7 +1633,8 @@ class ChatGPTWeb:
             minimum = slider.get_attribute('aria-valuemin')
             maximum = slider.get_attribute('aria-valuemax')
             current = slider.get_attribute('aria-valuenow')
-            if minimum != '0' or maximum != '2' or current not in ('0', '1', '2'):
+            if (minimum != '0' or maximum not in ('2', '4')
+                    or current not in tuple(str(i) for i in range(int(maximum) + 1))):
                 raise RuntimeError(f'{session.label}: unsupported ChatGPT thinking-effort slider')
             target = tuple(THINKING_EFFORTS).index(effort)
             position = int(current)
@@ -1566,7 +1645,7 @@ class ChatGPTWeb:
                 # A completed keypress does not imply that React has applied it.
                 # Resolve a fresh locator so this also survives slider rerenders.
                 power.locator(
-                    f'[role="slider"][aria-valuemin="0"][aria-valuemax="2"][aria-valuenow="{next_position}"]'
+                    f'[role="slider"][aria-valuemin="0"][aria-valuemax="{maximum}"][aria-valuenow="{next_position}"]'
                 ).wait_for(state='attached', timeout=30_000)
                 position = next_position
             selected.wait_for(state='visible', timeout=30_000)
@@ -1620,6 +1699,7 @@ class ChatGPTWeb:
         # logical newlines from the paragraph nodes instead.
         value = composer.last.evaluate(
             """element => {
+                if (element.matches('textarea, input')) return element.value;
                 if (element.matches('[contenteditable="true"]')) {
                     const children = Array.from(element.children);
                     if (children.length && children.every(child => child.tagName === 'P')) {
@@ -1698,6 +1778,10 @@ class ChatGPTWeb:
         ]
         if missing:
             uploader = session.page.locator('input[type="file"][aria-label="Attach photos"]')
+            if uploader.count() == 0:
+                uploader = session.page.locator(
+                    'input[type="file"][data-octane-native-image-picker-source="photos"]'
+                )
             if uploader.count() == 0:
                 raise RuntimeError(f'{session.label}: ChatGPT image upload input not found')
             uploader.last.set_input_files([

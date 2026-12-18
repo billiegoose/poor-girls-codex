@@ -74,15 +74,31 @@ Local tools are currently executed synchronously. The ChatGPT generations themse
 
 ## DOM boundary
 
-Selectors are intentionally localized to `chatgpt_web.py`:
+Selectors are localized to `chatgpt_web.py`; terminal-browser shares the composer,
+Send, and Stop selector candidates:
 
-- assistant turns: `[data-message-author-role="assistant"]`
-- assistant identity: `data-message-id`
-- composer: `#prompt-textarea`
-- send control: `button[data-testid="send-button"]`, with accessible-name fallback
+- assistant turns: `data-message-author-role`, `data-chatgpt-search-unit-key`, or `data-message-role`
+- assistant identity: `data-message-id`, `data-chatgpt-search-message-ids`, selection metadata, or the message element's `id`
+- composer: `#prompt-textarea`, the editor inside `[data-chatgpt-composer]`, `[contenteditable="true"][data-composer-markdown]`, or `textarea[data-mobile-composer-prompt]`, with accessible-name fallbacks
+- send control: `button[data-testid="send-button"]`, or the exact names Send, Send prompt, and Send message
+- stop control: `button[data-testid="stop-button"]`, or the exact names Stop, Stop answering, and Stop generating
 - JSON candidates: `pre code`, then `pre`
 
-The current live ChatGPT DOM exposes the composer as a contenteditable `DIV` with textbox semantics and exposes the send control only when text is present. Playwright's `fill()` and DOM button click work in background tabs.
+The signed-in Work composer can lack the `[data-chatgpt-composer]` wrapper and change
+its accessible name from Ask ChatGPT to Work with ChatGPT. Match its editor metadata
+before trying those labels. Read textarea drafts from `value` and contenteditable
+drafts from their logical paragraphs. Fill the draft before resolving Send: the
+empty composer can show a Voice control in its place. Playwright's `fill()` and DOM
+button click work in background tabs.
+
+The power picker supports the observed three- and five-position sliders. Resolve
+its menu through the trigger's ARIA relationship and verify
+`data-selected-reasoning-effort` when available; the open trigger can display only
+Select model. The None option continues to skip the picker entirely.
+
+`PGC_TEST_BROWSER_CHANNEL=chrome .venv/bin/python -m unittest discover -s tests -p 'test_chatgpt_dom.py'`
+runs the DOM regression fixtures with an installed Chrome. Omit the environment
+variable to use Playwright's bundled Chromium.
 
 ## Safety properties
 

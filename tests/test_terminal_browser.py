@@ -347,13 +347,8 @@ class TerminalBrowserTests(unittest.TestCase):
             [
                 mock.call(
                     page,
-                    "find",
-                    "role",
-                    "textbox",
                     "click",
-                    "--name",
-                    "Ask ChatGPT",
-                    "--exact",
+                    f":is({tb.COMPOSER_QUERY_SELECTOR}):visible >> nth=-1",
                 ),
                 mock.call(page, "press", "Meta+a"),
                 mock.call(page, "press", "Backspace"),
@@ -379,26 +374,16 @@ class TerminalBrowserTests(unittest.TestCase):
             [
                 mock.call(
                     page,
-                    "find",
-                    "role",
-                    "textbox",
                     "click",
-                    "--name",
-                    "Ask ChatGPT",
-                    "--exact",
+                    f":is({tb.COMPOSER_QUERY_SELECTOR}):visible >> nth=-1",
                 ),
                 mock.call(page, "press", "Meta+a"),
                 mock.call(page, "press", "Backspace"),
                 mock.call(page, "keyboard", "inserttext", "RESULT"),
                 mock.call(
                     page,
-                    "find",
-                    "role",
-                    "button",
                     "click",
-                    "--name",
-                    "Send",
-                    "--exact",
+                    f":is({tb.SEND_BUTTON_SELECTOR}):visible >> nth=-1",
                 ),
             ],
         )
@@ -421,7 +406,8 @@ class TerminalBrowserTests(unittest.TestCase):
             interface.submit(session, "RESULT")
 
         inserts = [call for call in action.call_args_list if "inserttext" in call.args]
-        sends = [call for call in action.call_args_list if "button" in call.args]
+        sends = [call for call in action.call_args_list
+                 if call.args[1:] == ("click", f":is({tb.SEND_BUTTON_SELECTOR}):visible >> nth=-1")]
         self.assertEqual(len(inserts), 1)
         self.assertEqual(len(sends), 1)
 
@@ -478,13 +464,8 @@ class TerminalBrowserTests(unittest.TestCase):
             [
                 mock.call(
                     page,
-                    "find",
-                    "role",
-                    "textbox",
                     "click",
-                    "--name",
-                    "Ask ChatGPT",
-                    "--exact",
+                    f":is({tb.COMPOSER_QUERY_SELECTOR}):visible >> nth=-1",
                 ),
                 mock.call(page, "press", "Meta+a"),
                 mock.call(page, "press", "Backspace"),

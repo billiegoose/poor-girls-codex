@@ -14,7 +14,10 @@ from chatgpt_web import (
     CHATGPT_LOGIN_NOTICE,
     CHATGPT_LOGIN_URL,
     CHATGPT_URL,
+    COMPOSER_QUERY_SELECTOR,
     MESSAGE_TOO_LONG_TEXT,
+    SEND_BUTTON_SELECTOR,
+    STOP_BUTTON_SELECTOR,
     MessageTooLongError,
     WebSession,
     WebSessionWatcher,
@@ -252,10 +255,11 @@ class TerminalBrowserChatGPT:
     def _transcript_script() -> str:
         return r"""(() => {
   const old = [...document.querySelectorAll('[data-message-author-role]')];
-  const nodes = old.length ? old : [...document.querySelectorAll('[data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]')];
+  const units = [...document.querySelectorAll('[data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"]')];
+  const nodes = old.length ? old : units.length ? units : [...document.querySelectorAll('[data-message-role="user"], [data-message-role="assistant"]')];
   const rows = [];
   for (const node of nodes.slice(-40)) {
-    let role = node.getAttribute('data-message-author-role');
+    let role = node.getAttribute('data-message-author-role') || node.getAttribute('data-message-role');
     const key = node.getAttribute('data-chatgpt-search-unit-key') || '';
     if (role !== 'user' && role !== 'assistant') {
       role = key.endsWith(':user') ? 'user' : key.endsWith(':assistant') ? 'assistant' : null;
@@ -270,7 +274,11 @@ class TerminalBrowserChatGPT:
       const selected = node.querySelector('[data-chatgpt-selection-message-id]');
       if (selected) id = selected.getAttribute('data-chatgpt-selection-message-id');
     }
-    let text = node.innerText || '';
+    if (!id && node.hasAttribute('data-message-role')) id = node.id || null;
+    const body = role === 'assistant'
+      ? node.querySelector('[data-markdown-text-style="assistant-message"], .markdown, [data-response-body], [data-assistant-markdown-root]')
+      : node.querySelector('[data-user-message-copy]');
+    let text = (body || node).innerText || '';
     text = text.trim();
     for (const prefix of ['ChatGPT said:', 'You said:']) {
       if (text === prefix) text = '';
@@ -429,11 +437,8 @@ class TerminalBrowserChatGPT:
     def is_generating(self, session: WebSession) -> bool:
         value = self.eval(
             session.page,
-            r"""(() => {
-  const candidates = [
-    document.querySelector('button[data-testid="stop-button"]'),
-    [...document.querySelectorAll('button')].find(b => ['Stop answering', 'Stop'].includes((b.getAttribute('aria-label') || b.innerText || '').trim()))
-  ].filter(Boolean);
+            """(() => {
+  const candidates = [...document.querySelectorAll(""" + json.dumps(STOP_BUTTON_SELECTOR) + """)];
   return candidates.some(e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length));
 })()""",
         )
@@ -473,19 +478,20 @@ class TerminalBrowserChatGPT:
     def composer_text(self, session: WebSession) -> str | None:
         value = self.eval(
             session.page,
-            r"""(() => {
-  const composer = [...document.querySelectorAll('[contenteditable="true"]')]
-    .find(e => (e.getAttribute('aria-label') || '') === 'Ask ChatGPT');
+            """(() => {
+  const composer = [...document.querySelectorAll(""" + json.dumps(COMPOSER_QUERY_SELECTOR) + r""")]
+    .filter(e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length)).at(-1);
   if (!composer) return null;
+  if (composer.matches('textarea, input')) return composer.value;
 
   // ProseMirror represents semantic fill/paste multiline text as one direct
   // block per logical line. innerText inserts an extra display newline between
   // those blocks, so reconstruct the actual submitted text from the blocks.
   const children = [...composer.children];
-  if (children.length > 0) {
+  if (children.length > 0 && children.every(child => child.tagName === 'P')) {
     return children.map(child => child.textContent || '').join('\n');
   }
-  return composer.textContent || '';
+  return composer.innerText || '';
 })()""",
         )
         return value if isinstance(value, str) else None
@@ -493,15 +499,10 @@ class TerminalBrowserChatGPT:
     def can_submit(self, session: WebSession) -> bool:
         value = self.eval(
             session.page,
-            r"""(() => {
-  const send = [...document.querySelectorAll('button')].find(button => {
-    const label = (button.getAttribute('aria-label') || '').trim();
-    const testid = (button.getAttribute('data-testid') || '').trim();
-    return label === 'Send' || label === 'Send prompt' || testid === 'send-button';
-  });
-  return !!send && !send.disabled && !!(
-    send.offsetWidth || send.offsetHeight || send.getClientRects().length
-  );
+            """(() => {
+  const send = [...document.querySelectorAll(""" + json.dumps(SEND_BUTTON_SELECTOR) + """)]
+    .filter(e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length)).at(-1);
+  return !!send && !send.disabled && send.getAttribute('aria-disabled') !== 'true';
 })()""",
         )
         return value is True
@@ -555,13 +556,8 @@ class TerminalBrowserChatGPT:
         # operation). This preserves multiline payloads exactly in ProseMirror.
         self.action(
             session.page,
-            "find",
-            "role",
-            "textbox",
             "click",
-            "--name",
-            "Ask ChatGPT",
-            "--exact",
+            f":is({COMPOSER_QUERY_SELECTOR}):visible >> nth=-1",
         )
         self.action(session.page, "press", "Meta+a")
         self.action(session.page, "press", "Backspace")
@@ -586,13 +582,8 @@ class TerminalBrowserChatGPT:
         try:
             self.action(
                 session.page,
-                "find",
-                "role",
-                "button",
                 "click",
-                "--name",
-                "Send",
-                "--exact",
+                f":is({SEND_BUTTON_SELECTOR}):visible >> nth=-1",
             )
         except RuntimeError:
             if self.latest_too_long_error_id(session) is not None:
